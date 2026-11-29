@@ -12,6 +12,7 @@ import {
   inspectSwapInstructions,
 } from "../security/programAllowlist.js";
 import { assertLiveAllowed } from "../security/dryRunGuard.js";
+import { mentionsPump } from "../security/pump.js";
 import { jupiterFetch, type JupiterPriority } from "./jupiterLimit.js";
 import { EXECUTE_TIMEOUT_MS, QUOTE_TIMEOUT_MS, fetchRetry, fetchTimeout, isLoopbackRpc, rpcConnection, withRpcFailover } from "../utils/http.js";
 import { afterBlockhashCheck, outAmountDiverged, sameMessageBytes } from "../security/simGap.js";
@@ -235,6 +236,7 @@ export class SolanaExecutor implements Executor {
       };
     }
     const order = (await orderRes.json()) as JupiterOrder;
+    if (mentionsPump(order)) return { ok: false, error: "pump_fun: blocked (fail closed)" };
     return { ok: true, order };
   }
 
@@ -466,7 +468,9 @@ export class SolanaExecutor implements Executor {
         const t = await res.text();
         return { ok: false, error: redactSecrets(`Jupiter quote ${res.status}: ${t.slice(0, 180)}`) };
       }
-      return { ok: true, quote: await res.json() };
+      const quote = await res.json();
+      if (mentionsPump(quote)) return { ok: false, error: "pump_fun: blocked (fail closed)" };
+      return { ok: true, quote };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
@@ -495,7 +499,9 @@ export class SolanaExecutor implements Executor {
         const t = await res.text();
         return { ok: false, error: redactSecrets(`Jupiter swap-instructions ${res.status}: ${t.slice(0, 180)}`) };
       }
-      return { ok: true, body: (await res.json()) as SwapInstructionsBody };
+      const parsed = (await res.json()) as SwapInstructionsBody;
+      if (mentionsPump(parsed)) return { ok: false, error: "pump_fun: blocked (fail closed)" };
+      return { ok: true, body: parsed };
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
@@ -543,6 +549,9 @@ export class SolanaExecutor implements Executor {
         sigVerify: false,
         replaceRecentBlockhash: true,
       });
+      if (mentionsPump(sim.value?.logs ?? [])) {
+        return { reason: "allowlist", detail: "pump_fun: blocked (fail closed)" };
+      }
       const reason = sellSimReasonFromRpc(sim.value);
       if (reason === "simulated") return { reason, detail: "buy-then-sell simulation succeeded" };
       if (reason === "no_balance") {

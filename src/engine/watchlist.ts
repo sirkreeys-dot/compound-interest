@@ -60,11 +60,25 @@ type LeaderboardResponse = {
   count?: number;
 };
 
+/** Monday 00:00 UTC after `now`. A trader dropped mid-week stays out until then. */
+export function weekCooldownUntil(now = new Date()): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const day = d.getUTCDay();
+  const daysUntilMonday = day === 0 ? 1 : day === 1 ? 7 : 8 - day;
+  d.setUTCDate(d.getUTCDate() + daysUntilMonday);
+  return d.toISOString();
+}
+
 export class Watchlist {
   private active: WatchedTrader[] = [];
+  private ranked: WatchedTrader[] = [];
   private alumni: Map<string, WatchedTrader> = new Map();
   private timer: NodeJS.Timeout | null = null;
   private paperBook = false;
+  private switchHooks: {
+    notify?: (text: string) => void;
+    pause?: (reason: string) => void;
+  } = {};
 
   constructor(
     private readonly cfg: AppConfig,
@@ -76,6 +90,11 @@ export class Watchlist {
   /** Dry-run cutoff reads dry_closed only. Live cutoff reads closed only. */
   usePaperBook(on: boolean): void {
     this.paperBook = on;
+  }
+
+  /** Alerts and the pause used when a trader is switched. Copying limits are unchanged. */
+  setSwitchHooks(hooks: { notify?: (text: string) => void; pause?: (reason: string) => void }): void {
+    this.switchHooks = hooks;
   }
 
   listActive(): WatchedTrader[] {
@@ -206,6 +225,74 @@ export class Watchlist {
     return dropped;
   }
 
+  private onCooldown(userId: string, now = new Date()): boolean {
+    if (!this.store) return false;
+    const until = this.store.getMeta(`cooldown_until:${userId}`);
+    if (!until) return false;
+    const t = Date.parse(until);
+    return Number.isFinite(t) && t > now.getTime();
+  }
+
+  private pickNext(excludeUserId: string, now: Date): WatchedTrader | null {
+    for (const t of this.ranked) {
+      if (t.userId === excludeUserId || t.enabled === false) continue;
+      if (this.onCooldown(t.userId, now)) continue;
+      return t;
+    }
+    return null;
+  }
+
+  /**
+   * Consecutive losing full closes. A win resets the count. The third loss
+   * stops new copies of that trader until next Monday 00:00 UTC and copies
+   * the next ranked trader. Open positions are left to the existing sell rules.
+   */
+  noteConsecutiveClose(opts: {
+    userId: string;
+    handle?: string | null;
+    pnlUsd: number;
+    now?: Date;
+  }): { switched: boolean; paused: boolean; streak: number } {
+    if (!this.store || !opts.userId) return { switched: false, paused: false, streak: 0 };
+    const key = `consec_loss:${opts.userId}`;
+    if (opts.pnlUsd >= 0) {
+      this.store.setMeta(key, "0");
+      return { switched: false, paused: false, streak: 0 };
+    }
+    const streak = Number(this.store.getMeta(key) ?? "0") + 1;
+    this.store.setMeta(key, String(streak));
+    if (streak < 3) return { switched: false, paused: false, streak };
+    const now = opts.now ?? new Date();
+    const until = weekCooldownUntil(now);
+    this.store.setMeta(`cooldown_until:${opts.userId}`, until);
+    this.store.setMeta(key, "0");
+    const dropped = this.active.find((t) => t.userId === opts.userId);
+    this.active = this.active.filter((t) => t.userId !== opts.userId);
+    if (dropped) {
+      this.alumni.set(opts.userId, { ...dropped, activeForEntries: false });
+      this.persistAlumni();
+    }
+    const oldName = opts.handle ?? dropped?.handle ?? opts.userId;
+    const reason = `3 consecutive losing copy-trades; cooldown until ${until}`;
+    const next = this.pickNext(opts.userId, now);
+    if (!next) {
+      this.switchHooks.pause?.(`no_eligible_trader:${opts.userId}`);
+      this.switchHooks.notify?.(
+        `<b>Copying paused</b>\nStopped ${oldName}.\nNo eligible trader left.\nReason: ${reason}`,
+      );
+      return { switched: true, paused: true, streak: 3 };
+    }
+    if (!this.active.some((t) => t.userId === next.userId)) {
+      this.active.push({ ...next, activeForEntries: true });
+      this.alumni.delete(next.userId);
+      this.persistAlumni();
+    }
+    this.switchHooks.notify?.(
+      `<b>Switched trader</b>\nOld: ${oldName}\nNew: ${next.handle ?? next.userId}\nReason: ${reason}`,
+    );
+    return { switched: true, paused: false, streak: 3 };
+  }
+
   async refresh(reason: string): Promise<WatchlistChange> {
     const prev = [...this.active];
     let next: WatchedTrader[];
@@ -234,6 +321,9 @@ export class Watchlist {
     } else {
       next = await this.fetchLeaderboardTop();
     }
+
+    this.ranked = next.map((t) => ({ ...t }));
+    next = next.filter((t) => !this.onCooldown(t.userId));
 
     if (this.cfg.leaderboard.autoDropNegativePnl && this.store) {
       const minCloses = this.cfg.leaderboard.autoDropMinCloses;
@@ -282,6 +372,12 @@ export class Watchlist {
 
     if (added.length || removed.length || reason === "startup") {
       if (added.length || removed.length) await this.onChange?.(change);
+    }
+    if (next.length === 0) {
+      this.switchHooks.pause?.("no_eligible_trader");
+      this.switchHooks.notify?.(
+        `<b>Copying paused</b>\nNo eligible trader left on the leaderboard.`,
+      );
     }
     return change;
   }

@@ -72,6 +72,10 @@ export class CopyEngine {
     private readonly fomo: FomoRestClient | null = null,
   ) {
     this.watchlist.usePaperBook(env.dryRun);
+    this.watchlist.setSwitchHooks({
+      notify: (text) => this.fire(this.tg.send(text)),
+      pause: (reason) => this.kill.pause(reason),
+    });
   }
 
   async handleAlert(alert: NormalizedAlert, opts?: { suppressBuy?: boolean }): Promise<void> {
@@ -802,7 +806,16 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
 
     if (dryRun) this.store.addPaperRealizedPnl(pnl);
     else this.store.addRealizedPnl(pnl);
-    if (fullyClosed) this.watchlist.dropNegativeNow(dryRun);
+    if (fullyClosed) {
+      this.watchlist.dropNegativeNow(dryRun);
+      if (locked.traderUserId) {
+        this.watchlist.noteConsecutiveClose({
+          userId: locked.traderUserId,
+          handle: locked.traderHandle,
+          pnlUsd: pnl,
+        });
+      }
+    }
 
     if (
       fullyClosed &&

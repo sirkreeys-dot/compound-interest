@@ -315,7 +315,7 @@ export function classifySellSimulation(err: unknown, logs?: string[] | null): Se
   ) {
     return "honeypot";
   }
-  return "honeypot";
+  return "inconclusive";
 }
 
 function writableStatic(index: number, header: VersionedTransaction["message"]["header"], staticLen: number): boolean {

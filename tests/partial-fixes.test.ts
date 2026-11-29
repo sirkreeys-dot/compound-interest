@@ -206,7 +206,8 @@ describe("H6 trap tokens", () => {
   it("classifies honeypot simulations separately from an empty wallet", () => {
     assert.equal(classifySellSimulation(null), "ok");
     assert.equal(classifySellSimulation({ InstructionError: [2, "Custom"] }, ["custom program error: 0x1"]), "no_balance");
-    assert.equal(classifySellSimulation({ InstructionError: [2, { Custom: 30 }] }, ["custom program error: 0x1e"]), "honeypot");
+    assert.equal(classifySellSimulation({ InstructionError: [2, { Custom: 30 }] }, ["custom program error: 0x1e"]), "inconclusive");
+    assert.equal(classifySellSimulation({ InstructionError: [0, { Custom: 17 }] }, ["Account is frozen"]), "honeypot");
   });
 
   it("builds one simulation transaction that runs the buy before the sell", () => {

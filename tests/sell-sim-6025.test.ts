@@ -48,6 +48,17 @@ describe("6025 is not a honeypot", () => {
     assert.equal(sellSimVerdict("honeypot", false).refuseBuy, true);
   });
 
+  it("unknown simulation errors are inconclusive and the log keeps the real error", () => {
+    assert.equal(classifySellSimulation({ InstructionError: [9, { Custom: 9999 }] }), "inconclusive");
+    const line = sellSimLogLine("sim_inconclusive", true, '{"InstructionError":[9,{"Custom":9999}]}');
+    assert.match(line, /outcome=failed/);
+    assert.match(line, /9999/);
+    assert.doesNotMatch(line, /reason=honeypot/);
+    assert.equal(sellSimVerdict("sim_inconclusive", true).refuseBuy, true);
+    assert.equal(nextSimAction("sim_inconclusive", 0), "requote");
+    assert.equal(nextSimAction("sim_inconclusive", 1), "done");
+  });
+
   it("classifies slippage 6001 as inconclusive, not a honeypot", () => {
     assert.equal(classifySellSimulation({ InstructionError: [3, { Custom: 6001 }] }), "inconclusive");
   });

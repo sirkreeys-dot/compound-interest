@@ -34,7 +34,7 @@ import {
 import { evaluateFakeLiquidity, evaluateQuoteDepth, jupiterImpactBps, bestSolanaPair } from "../security/fakeLiquidity.js";
 import { redactSecrets } from "../security/redact.js";
 import { simulateAndValidateSwap } from "../security/simulateSwap.js";
-import { roundTripRejection } from "../security/roundTrip.js";
+import { roundTripWithFeeRejection } from "../security/roundTrip.js";
 import {
   evaluateLiquidity,
   evaluateTopHolder,
@@ -289,6 +289,38 @@ export class SolanaExecutor implements Executor {
     return this.dryRunPubkey || null;
   }
 
+  /** TransferFeeConfig from the mint. A missing read refuses the buy. */
+  private async transferFeeForRoundTrip(
+    mint: string,
+  ): Promise<{ ok: true; bps: number } | { ok: false; error: string }> {
+    if (this.rpcUnusable()) {
+      return { ok: false, error: "round_trip: mint inspection unavailable (fail closed)" };
+    }
+    const opts = {
+      mode: "block" as const,
+      blockFreezeAuthority: false,
+      blockTransferHooks: false,
+      blockMintAuthority: false,
+      maxTransferFeeBps: 10_000,
+      transferFeePolicy: "off" as const,
+    };
+    let finding = await inspectSolanaMint(this.rpcUrl, mint, opts);
+    if (finding.transferFeeBps == null && this.secondaryRpc) {
+      finding = await inspectSolanaMint(this.secondaryRpc, mint, opts);
+    }
+    if (
+      finding.transferFeeBps == null ||
+      finding.blockReason === "inspect_failed" ||
+      finding.blockReason === "mint_not_found"
+    ) {
+      return {
+        ok: false,
+        error: `round_trip: transfer fee unreadable (${finding.blockReason ?? "missing"}) (fail closed)`,
+      };
+    }
+    return { ok: true, bps: finding.transferFeeBps };
+  }
+
   private async roundTripError(
     buyToken: string,
     outAmount: string | undefined,
@@ -326,7 +358,9 @@ export class SolanaExecutor implements Executor {
       });
       outUsd = valued?.usd ?? null;
     }
-    const quoteErr = roundTripRejection(sellUsd, outUsd, max);
+    const fee = await this.transferFeeForRoundTrip(buyToken);
+    if (!fee.ok) return this.finishSellSim("high_tax", live, fee.error);
+    const quoteErr = roundTripWithFeeRejection(sellUsd, outUsd, fee.bps, max);
     if (quoteErr) return this.finishSellSim("high_tax", live, quoteErr);
     const depth = await this.quoteDepthError(
       buyToken,

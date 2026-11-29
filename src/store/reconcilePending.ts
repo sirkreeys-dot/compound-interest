@@ -8,12 +8,15 @@ import type { EnvConfig } from "../config.js";
 import type { TelegramNotifier } from "../notify/telegram.js";
 import type { AppConfig } from "../types.js";
 import { log } from "../utils/logger.js";
-import { rpcConnection } from "../utils/http.js";
+import { isLoopbackRpc, rpcConnection } from "../utils/http.js";
 import { redactSecrets } from "../security/redact.js";
 import type { PendingSwap, Store } from "./db.js";
 import { randomUUID } from "node:crypto";
 
 export type PendingOutcome = "confirmed" | "failed" | "expired" | "unknown";
+
+/** Bounded reads of getSignatureStatuses. An unknown signature is never resent. */
+export const UNKNOWN_STATUS_POLLS = 3;
 
 export async function reconcilePendingSwaps(opts: {
   store: Store;
@@ -21,6 +24,8 @@ export async function reconcilePendingSwaps(opts: {
   cfg: AppConfig;
   tg: TelegramNotifier;
   rpcUrl: string;
+  /** Local validator. Default false so a loopback URL is not treated as mainnet. */
+  allowLoopback?: boolean;
   connection?: Connection;
   getSignatureStatuses?: (
     sigs: string[],
@@ -40,7 +45,7 @@ export async function reconcilePendingSwaps(opts: {
 
   const conn =
     opts.connection ??
-    (opts.rpcUrl && !/127\.0\.0\.1|localhost/i.test(opts.rpcUrl) ? rpcConnection(opts.rpcUrl) : null);
+    (opts.rpcUrl && (opts.allowLoopback || !isLoopbackRpc(opts.rpcUrl)) ? rpcConnection(opts.rpcUrl) : null);
 
   for (const row of rows) {
     try {
@@ -55,7 +60,7 @@ export async function reconcilePendingSwaps(opts: {
         error: e instanceof Error ? e.message : String(e),
       });
       await opts.tg.send(
-        `<b>⚠️ Pending swap unknown</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature ?? "?"}</code>\n${redactSecrets(e instanceof Error ? e.message : String(e))}\nNot retrying. Will check again.`,
+        `<b>⚠️ Pending swap unknown</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature ?? "?"}</code>\n${redactSecrets(e instanceof Error ? e.message : String(e))}\nNot resending. Will check again.`,
       );
     }
   }
@@ -143,6 +148,26 @@ export async function classifyPendingSignature(
   return "unknown";
 }
 
+/** Read the signature a few times. Stop early once it is confirmed, failed, or expired. */
+export async function pollSignatureOutcome(
+  row: PendingSwap,
+  opts: {
+    conn: Connection | null;
+    getSignatureStatuses?: (
+      sigs: string[],
+    ) => Promise<Array<{ confirmationStatus?: string | null; err?: unknown } | null>>;
+    isBlockhashValid?: (blockhash: string) => Promise<boolean>;
+    getBlockHeight?: () => Promise<number>;
+  },
+): Promise<PendingOutcome> {
+  let outcome: PendingOutcome = "unknown";
+  for (let i = 0; i < UNKNOWN_STATUS_POLLS; i++) {
+    outcome = await classifyPendingSignature(row, opts);
+    if (outcome !== "unknown") return outcome;
+  }
+  return outcome;
+}
+
 async function reconcileOne(
   row: PendingSwap,
   opts: {
@@ -175,7 +200,7 @@ async function reconcileOne(
     return "unresolved";
   }
 
-  const outcome = await classifyPendingSignature(row, opts);
+  const outcome = await pollSignatureOutcome(row, opts);
   if (outcome === "failed") {
     opts.store.updatePendingSwap(row.id, {
       status: "failed",
@@ -211,7 +236,7 @@ async function reconcileOne(
   });
   if (!already) {
     await opts.tg.send(
-      `<b>⚠️ Pending ${row.side} unknown</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>\nNot retrying. Will check again.`,
+      `<b>⚠️ Pending ${row.side} unknown</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>\nNot resending. Will check again.`,
     );
   }
   return "unresolved";

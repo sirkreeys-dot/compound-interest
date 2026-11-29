@@ -200,13 +200,65 @@ describe("H5 crash recovery outcomes", () => {
     assert.equal(store.getPendingSwap("buy-rpc")!.status, "unknown");
     store.close();
   });
+
+  it("polls getSignatureStatuses three times, alerts, and does not send", async () => {
+    const dir = path.join(tmp, "h5-poll");
+    fs.rmSync(dir, { recursive: true, force: true });
+    const store = new Store(dir);
+    const cfg = loadAppConfig(path.join(root, "config.example.yaml"));
+    const sent: string[] = [];
+    const tg = new TelegramNotifier("", "");
+    tg.send = async (html: string) => {
+      sent.push(html);
+    };
+    let polls = 0;
+    let sends = 0;
+    store.insertPendingSwap({
+      id: "unk-poll",
+      chain: "solana",
+      side: "buy",
+      tokenAddress: MINT,
+      sourceEventId: "unk-poll",
+      sizeUsd: 2,
+    });
+    store.updatePendingSwap("unk-poll", {
+      status: "broadcast",
+      txSignature: "sig-unk",
+      blockhash: "bh-unk",
+      lastValidBlockHeight: 100,
+    });
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg,
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => {
+        polls++;
+        return [null];
+      },
+      isBlockhashValid: async () => true,
+      getWalletTokenAmount: async () => {
+        sends++;
+        return "100";
+      },
+    });
+    assert.equal(polls, 3);
+    assert.equal(sends, 0);
+    assert.equal(store.getPendingSwap("unk-poll")!.status, "unknown");
+    assert.match(store.getPendingSwap("unk-poll")!.notes ?? "", /do not retry/);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, /Not resending/);
+    store.close();
+  });
 });
 
 describe("H6 trap tokens", () => {
   it("classifies honeypot simulations separately from an empty wallet", () => {
     assert.equal(classifySellSimulation(null), "ok");
     assert.equal(classifySellSimulation({ InstructionError: [2, "Custom"] }, ["custom program error: 0x1"]), "no_balance");
-    assert.equal(classifySellSimulation({ InstructionError: [2, { Custom: 30 }] }, ["custom program error: 0x1e"]), "honeypot");
+    assert.equal(classifySellSimulation({ InstructionError: [2, { Custom: 30 }] }, ["custom program error: 0x1e"]), "inconclusive");
+    assert.equal(classifySellSimulation({ InstructionError: [0, { Custom: 17 }] }, ["Account is frozen"]), "honeypot");
   });
 
   it("builds one simulation transaction that runs the buy before the sell", () => {

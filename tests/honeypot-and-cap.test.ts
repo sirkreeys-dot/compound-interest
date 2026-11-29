@@ -10,7 +10,7 @@ import {
   OVERHEAD_HARD_CAP_LAMPORTS,
   sumOverheadLamports,
 } from "../src/security/overhead.js";
-import { roundTripRejection } from "../src/security/roundTrip.js";
+import { bothLegTransferFeeLossBps, roundTripRejection, roundTripWithFeeRejection } from "../src/security/roundTrip.js";
 import { sellSimLogLine, sellSimReasonFromRpc, sellSimVerdict, type SellSimReason } from "../src/security/sellSim.js";
 import { inspectSolanaMint } from "../src/security/tokenSafety.js";
 
@@ -55,6 +55,8 @@ describe("sell simulation outcomes", () => {
     "high_tax",
     "no_route",
     "sim_error",
+    "sim_inconclusive",
+    "rate_limited",
     "timeout",
     "allowlist",
   ];
@@ -102,6 +104,32 @@ describe("honeypot safety fixtures refuse the buy", () => {
   it("extreme sell tax above 25% is rejected", () => {
     const err = roundTripRejection(2, 1.4, 2500);
     assert.match(err ?? "", /round_trip/);
+  });
+
+  it("counts a Token-2022 transfer fee on both legs against the 25% round trip", async () => {
+    assert.equal(bothLegTransferFeeLossBps(0), 0);
+    const small = bothLegTransferFeeLossBps(100);
+    assert.ok(small < 2500);
+    assert.equal(roundTripWithFeeRejection(2, 2, 100, 2500), null);
+    const heavy = bothLegTransferFeeLossBps(1500);
+    assert.ok(heavy > 2500);
+    assert.match(roundTripWithFeeRejection(2, 2, 1500, 2500) ?? "", /transfer fee/);
+    const unread = await inspectSolanaMint("http://127.0.0.1", MINT, {
+      mode: "block",
+      getParsedAccountInfo: async () => {
+        throw new Error("rpc down");
+      },
+    });
+    assert.equal(unread.transferFeeBps, undefined);
+    assert.equal(unread.blockReason, "inspect_failed");
+    const readable = await inspectSolanaMint("http://127.0.0.1", MINT, {
+      mode: "block",
+      maxTransferFeeBps: 10_000,
+      getParsedAccountInfo: mintInfo([
+        { extension: "transferFeeConfig", state: { newerTransferFee: { transferFeeBasisPoints: 1500 } } },
+      ]),
+    });
+    assert.equal(readable.transferFeeBps, 1500);
   });
 
   it("transfer hook, permanent delegate, transfer fee, and freeze authority block", async () => {

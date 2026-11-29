@@ -18,6 +18,7 @@ import {
   VersionedTransaction,
   type AddressLookupTableAccount,
 } from "@solana/web3.js";
+import { isPumpProgram } from "./pump.js";
 import { checkTopLevelFundFlow } from "./fundFlow.js";
 
 export const DEFAULT_SOLANA_PROGRAM_ALLOWLIST: string[] = [
@@ -103,6 +104,12 @@ export function inspectSwapInstructions(opts: {
     const pid = program.toBase58();
     if (!allow.has(pid)) {
       return { ok: false, error: `tx: program ${pid} is not on the allowlist` };
+    }
+    if (
+      isPumpProgram(pid) ||
+      ix.accountKeyIndexes.some((idx) => isPumpProgram(opts.accountKeys[idx]?.toBase58()))
+    ) {
+      return { ok: false, error: "pump_fun: blocked (fail closed)" };
     }
     const accounts = [];
     for (const idx of ix.accountKeyIndexes) {

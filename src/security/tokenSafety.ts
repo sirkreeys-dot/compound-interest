@@ -15,6 +15,8 @@ export interface TokenSafetyFinding {
   mintAuthority: string | null;
   hasTransferHook: boolean;
   hasTransferFee: boolean;
+  /** Basis points from TransferFeeConfig. Null when the mint account could not be read. */
+  transferFeeBps?: number;
   /** Raw supply string when the parsed mint included it. */
   supply: string | null;
   warnings: string[];
@@ -162,6 +164,7 @@ export async function inspectSolanaMint(
         finding.mintAuthority = info.mintAuthority ?? null;
         if (info.supply != null) finding.supply = String(info.supply);
         const exts = info.extensions ?? [];
+        let parsedFeeBps = 0;
         for (const e of exts) {
           const name = (e.extension ?? "").toLowerCase();
           if (name === "transferhook" || name === "transfer_hook") {
@@ -177,6 +180,7 @@ export async function inspectSolanaMint(
               state?.newerTransferFee?.transferFeeBasisPoints ?? 0,
               state?.olderTransferFee?.transferFeeBasisPoints ?? 0,
             );
+            parsedFeeBps = Math.max(parsedFeeBps, bps);
             const maxFee = opts.maxTransferFeeBps ?? 100;
             if (bps > maxFee) {
               finding.warnings.push(`transfer fee ${bps}bps > max ${maxFee}`);
@@ -214,6 +218,7 @@ export async function inspectSolanaMint(
             }
           }
         }
+        finding.transferFeeBps = parsedFeeBps;
       }
     }
 

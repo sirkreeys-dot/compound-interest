@@ -24,6 +24,7 @@ import {
   accountKeysFromLoadedMessage,
   inspectSwapInstructions,
 } from "../src/security/programAllowlist.js";
+import { mentionsPump } from "../src/security/pump.js";
 import { redactSecrets } from "../src/security/redact.js";
 import { evaluateSimulatedBalances, WSOL_MINT } from "../src/security/simulateSwap.js";
 import { Store } from "../src/store/db.js";
@@ -74,6 +75,54 @@ describe("C1 program allowlist and instruction decode", () => {
     });
     assert.equal(r.ok, false);
     if (!r.ok) assert.match(r.error, /not on the allowlist/);
+  });
+
+  it("rejects a top-level pump.fun bonding-curve program", () => {
+    const payer = Keypair.generate();
+    const pump = new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
+    const tx = v0(
+      payer,
+      new TransactionInstruction({ programId: pump, keys: [], data: Buffer.from([0]) }),
+    );
+    const keys = accountKeysFromLoadedMessage(tx, []);
+    assert.ok(keys);
+    const r = inspectSwapInstructions({
+      tx,
+      accountKeys: keys!,
+      ourPubkey: payer.publicKey,
+      allowlist: allow,
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, /not on the allowlist/);
+  });
+
+  it("blocks pump.fun inside an allowlisted AMM instruction and in route labels", () => {
+    const payer = Keypair.generate();
+    const jup = new PublicKey("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
+    const pumpAmm = new PublicKey("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+    const tx = v0(
+      payer,
+      new TransactionInstruction({
+        programId: jup,
+        keys: [{ pubkey: pumpAmm, isSigner: false, isWritable: false }],
+        data: Buffer.from([1]),
+      }),
+    );
+    const keys = accountKeysFromLoadedMessage(tx, [])!;
+    const r = inspectSwapInstructions({
+      tx,
+      accountKeys: keys,
+      ourPubkey: payer.publicKey,
+      allowlist: allow,
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.error, /pump_fun: blocked/);
+    assert.equal(mentionsPump({ routePlan: [{ swapInfo: { label: "Pump.fun" } }] }), true);
+    assert.equal(
+      mentionsPump(["Program pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA invoke [2]"]),
+      true,
+    );
+    assert.equal(mentionsPump({ routePlan: [{ swapInfo: { label: "Whirlpool" } }] }), false);
   });
 
   it("rejects Approve and a second required signer", () => {

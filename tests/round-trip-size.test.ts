@@ -14,7 +14,7 @@ import {
   compileRoundTripForSim,
 } from "../src/security/sellSim.js";
 import { sellSimVerdict } from "../src/security/sellSim.js";
-import { jupiterFetch, jupiterHeaders, JupiterLimiter, ladderStep, rateLimitBackoffMs } from "../src/execution/jupiterLimit.js";
+import { clearJupiterCacheForTests, jupiterFetch, jupiterHeaders, JupiterLimiter, ladderStep, rateLimitBackoffMs } from "../src/execution/jupiterLimit.js";
 
 function alt(addresses: PublicKey[]): AddressLookupTableAccount {
   return new AddressLookupTableAccount({
@@ -153,5 +153,53 @@ describe("Jupiter rate limit and API key header", () => {
     limiter.releaseToken();
     await buy;
     assert.deepEqual(order, ["sell", "buy"]);
+  });
+
+  it("spaces a second Jupiter request instead of bursting", async () => {
+    const limiter = new JupiterLimiter(1, 2);
+    await limiter.acquire("buy");
+    let done = false;
+    const second = limiter.acquire("buy").then(() => {
+      done = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(done, false);
+    await second;
+    assert.equal(done, true);
+  });
+
+  it("dedupes identical GET /order requests and does not cache /execute", async () => {
+    clearJupiterCacheForTests();
+    let orders = 0;
+    let executes = 0;
+    const original = globalThis.fetch;
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes("/execute")) executes++;
+      else orders++;
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const limiter = new JupiterLimiter(100, 10);
+    try {
+      await Promise.all([
+        jupiterFetch("https://api.jup.ag/swap/v2/order?amount=2", { method: "GET" }, { priority: "buy", limiter }),
+        jupiterFetch("https://api.jup.ag/swap/v2/order?amount=2", { method: "GET" }, { priority: "buy", limiter }),
+      ]);
+      assert.equal(orders, 1);
+      await jupiterFetch(
+        "https://api.jup.ag/swap/v2/execute",
+        { method: "POST", body: "{\"signedTransaction\":\"abc\"}" },
+        { priority: "sell", limiter, retry429: false },
+      );
+      await jupiterFetch(
+        "https://api.jup.ag/swap/v2/execute",
+        { method: "POST", body: "{\"signedTransaction\":\"abc\"}" },
+        { priority: "sell", limiter, retry429: false },
+      );
+      assert.equal(executes, 2);
+    } finally {
+      globalThis.fetch = original;
+      clearJupiterCacheForTests();
+    }
   });
 });

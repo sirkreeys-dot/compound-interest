@@ -8,20 +8,31 @@ export class JupiterLimiter {
   private readonly high: Array<() => void> = [];
   private readonly low: Array<() => void> = [];
   private timer: ReturnType<typeof setInterval> | null = null;
+  private lastGrantAt = 0;
 
   constructor(private readonly perSec: number, initialTokens?: number) {
     const cap = Math.max(1, Math.floor(perSec));
     this.tokens = initialTokens ?? cap;
   }
 
+  private spacingMs(): number {
+    return Math.max(1, Math.ceil(1000 / Math.max(1, this.perSec)));
+  }
+
+  private spaced(): boolean {
+    return Date.now() - this.lastGrantAt >= this.spacingMs();
+  }
+
   acquire(priority: JupiterPriority): Promise<void> {
     this.arm();
-    if (priority === "sell" && this.tokens > 0 && this.high.length === 0) {
+    if (priority === "sell" && this.tokens > 0 && this.high.length === 0 && this.spaced()) {
       this.tokens--;
+      this.lastGrantAt = Date.now();
       return Promise.resolve();
     }
-    if (priority === "buy" && this.tokens > 0 && this.high.length === 0) {
+    if (priority === "buy" && this.tokens > 0 && this.high.length === 0 && this.spaced()) {
       this.tokens--;
+      this.lastGrantAt = Date.now();
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -55,9 +66,10 @@ export class JupiterLimiter {
   }
 
   private drain(): void {
-    while (this.tokens > 0 && (this.high.length > 0 || this.low.length > 0)) {
+    while (this.tokens > 0 && this.spaced() && (this.high.length > 0 || this.low.length > 0)) {
       const queue = this.high.length > 0 ? this.high : this.low;
       this.tokens--;
+      this.lastGrantAt = Date.now();
       const next = queue.shift();
       next?.();
     }
@@ -139,6 +151,7 @@ const QUOTE_CACHE_MS = 4_000;
 
 type CachedGet = { at: number; status: number; body: string };
 const getCache = new Map<string, CachedGet>();
+const inflightGets = new Map<string, Promise<{ status: number; body: string }>>();
 
 function requestBody(body: RequestInit["body"]): string {
   if (body == null) return "";
@@ -150,7 +163,7 @@ function requestBody(body: RequestInit["body"]): string {
 export function cacheableJupiterRequest(url: string, method: string, body: string): boolean {
   if (url.includes("/execute")) return false;
   if (body.includes("signedTransaction")) return false;
-  if (method === "GET" && (url.includes("/quote") || url.includes("/price/"))) return true;
+  if (method === "GET" && (url.includes("/quote") || url.includes("/price/") || url.includes("/order"))) return true;
   if (method === "POST" && url.includes("/swap-instructions")) return true;
   return false;
 }
@@ -163,6 +176,7 @@ export function backoffWithJitter(baseMs: number, rand = Math.random()): number 
 
 export function clearJupiterCacheForTests(): void {
   getCache.clear();
+  inflightGets.clear();
 }
 
 export async function jupiterFetch(
@@ -191,30 +205,43 @@ export async function jupiterFetch(
     if (hit && Date.now() - hit.at < QUOTE_CACHE_MS) {
       return new Response(hit.body, { status: hit.status });
     }
+    const pending = inflightGets.get(cacheKey);
+    if (pending) {
+      const shared = await pending;
+      return new Response(shared.body, { status: shared.status });
+    }
   }
-  const attempts = opts.retry429 === false ? 1 : RATE_LIMIT_ATTEMPTS;
-  let last: Response | null = null;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    await limiter.acquire(opts.priority);
-    last = await fetchRetry(
-      input,
-      { ...init, method, headers },
-      {
-        timeoutMs: opts.timeoutMs ?? QUOTE_TIMEOUT_MS,
-        retries: 2,
-        fetchImpl: opts.fetchImpl,
-        retry429: false,
-      },
-    );
-    if (last.status !== 429 || attempt === attempts - 1) break;
-    const base = rateLimitBackoffMs(attempt, last.headers.get("retry-after"));
-    await sleepRateLimit(backoffWithJitter(base));
+  const load = (async () => {
+    const attempts = opts.retry429 === false ? 1 : RATE_LIMIT_ATTEMPTS;
+    let last: Response | null = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      await limiter.acquire(opts.priority);
+      last = await fetchRetry(
+        input,
+        { ...init, method, headers },
+        {
+          timeoutMs: opts.timeoutMs ?? QUOTE_TIMEOUT_MS,
+          retries: 2,
+          fetchImpl: opts.fetchImpl,
+          retry429: false,
+        },
+      );
+      if (last.status !== 429 || attempt === attempts - 1) break;
+      const base = rateLimitBackoffMs(attempt, last.headers.get("retry-after"));
+      await sleepRateLimit(backoffWithJitter(base));
+    }
+    const res = last ?? new Response("", { status: 429 });
+    const text = await res.text();
+    if (useCache && res.status === 200) {
+      getCache.set(cacheKey, { at: Date.now(), status: res.status, body: text });
+    }
+    return { status: res.status, body: text };
+  })();
+  if (useCache) inflightGets.set(cacheKey, load);
+  try {
+    const done = await load;
+    return new Response(done.body, { status: done.status });
+  } finally {
+    inflightGets.delete(cacheKey);
   }
-  const res = last ?? new Response("", { status: 429 });
-  if (useCache && res.status === 200) {
-    const body = await res.text();
-    getCache.set(cacheKey, { at: Date.now(), status: res.status, body });
-    return new Response(body, { status: res.status });
-  }
-  return res;
 }

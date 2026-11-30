@@ -655,15 +655,17 @@ export class Store {
       .run((cur + add).toString(), usd, id);
   }
 
-  /** Buys signed but not yet reconciled. Counted against the daily budget so a crash cannot overspend. */
-  unresolvedBuyUsd(): number {
+  /** Today's unresolved buys. Older rows stay on disk but no longer reserve the daily budget. */
+  unresolvedBuyUsd(now = new Date()): number {
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
     const row = this.db
       .prepare(
         `SELECT coalesce(sum(size_usd), 0) AS usd FROM pending_swaps
          WHERE side = 'buy'
-           AND status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')`,
+           AND status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')
+           AND created_at >= ?`,
       )
-      .get() as { usd: number };
+      .get(start) as { usd: number };
     return Number(row.usd) || 0;
   }
 
@@ -1048,8 +1050,9 @@ export class Store {
     expectedOutRaw?: string | null;
     notes?: string | null;
     positionId?: string | null;
+    createdAt?: string;
   }): void {
-    const now = new Date().toISOString();
+    const now = p.createdAt ?? new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO pending_swaps (

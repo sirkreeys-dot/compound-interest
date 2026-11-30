@@ -22,6 +22,8 @@ async function main(): Promise<void> {
   process.env.DRY_RUN = "true";
   const env = loadEnv();
   env.dryRun = true;
+  env.solanaPrivateKey = "";
+  env.basePrivateKey = "";
   log.info(
     process.env.SOLANA_RPC_URL?.trim()
       ? "Replay RPC: SOLANA_RPC_URL from the environment (URL not logged)"

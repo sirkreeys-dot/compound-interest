@@ -99,6 +99,8 @@ export interface AppConfig {
     blockMintAuthority: boolean;
     /** Block when the largest token account holds more than this share. 0 disables. */
     maxTopHolderBps: number;
+    /** Block when the largest 10 non-pool accounts together hold more than this share. */
+    maxTop10HolderBps: number;
     /** Block when a sell quote of the buy output loses more than this vs USD in. 0 disables. */
     roundTripMaxLossBps: number;
     /** Block when external liquidity is below this USD. 0 disables. Fail closed when enabled. */

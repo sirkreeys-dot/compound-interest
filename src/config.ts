@@ -77,6 +77,7 @@ const configSchema = z.object({
     blockTransferHooks: z.boolean().default(true),
     blockMintAuthority: z.boolean().default(true),
     maxTopHolderBps: z.number().int().nonnegative().default(9000),
+    maxTop10HolderBps: z.number().int().nonnegative().default(9500),
     roundTripMaxLossBps: z.number().int().nonnegative().default(2500),
     minLiquidityUsd: z.number().nonnegative().default(10_000),
     /** Token-2022 transfer fee above this bps fails closed. */
@@ -293,6 +294,9 @@ export function weakenedSafetySettings(cfg: AppConfig): string[] {
   }
   if (!(cfg.filters.maxTopHolderBps > 0) || cfg.filters.maxTopHolderBps > 9000) {
     weakened.push(`maxTopHolderBps ${cfg.filters.maxTopHolderBps} outside 1..9000`);
+  }
+  if (!(cfg.filters.maxTop10HolderBps > 0) || cfg.filters.maxTop10HolderBps > 9500) {
+    weakened.push(`maxTop10HolderBps ${cfg.filters.maxTop10HolderBps} outside 1..9500`);
   }
   if (!(cfg.filters.roundTripMaxLossBps > 0) || cfg.filters.roundTripMaxLossBps > 2500) {
     weakened.push(`roundTripMaxLossBps ${cfg.filters.roundTripMaxLossBps} outside 1..2500`);

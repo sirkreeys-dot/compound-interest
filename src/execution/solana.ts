@@ -11,7 +11,7 @@ import {
   accountKeysFromLoadedMessage,
   inspectSwapInstructions,
 } from "../security/programAllowlist.js";
-import { assertLiveAllowed } from "../security/dryRunGuard.js";
+import { assertLiveAllowed, liveTradingEnabled } from "../security/dryRunGuard.js";
 import { mentionsPump } from "../security/pump.js";
 import { jupiterFetch, type JupiterPriority } from "./jupiterLimit.js";
 import { EXECUTE_TIMEOUT_MS, QUOTE_TIMEOUT_MS, fetchRetry, fetchTimeout, isLoopbackRpc, rpcConnection, withRpcFailover } from "../utils/http.js";
@@ -38,6 +38,9 @@ import { roundTripWithFeeRejection } from "../security/roundTrip.js";
 import {
   evaluateLiquidity,
   evaluateTopHolder,
+  annotateHolderOwners,
+  holderAmountsExcludingPools,
+  knownPoolHolderAddresses,
   fetchLargestHolderAmount,
   inspectSolanaMint,
   mintInspectionUnavailable,
@@ -129,7 +132,7 @@ export class SolanaExecutor implements Executor {
     this.allowLoopback = env.solanaAllowLoopback === true;
     this.store = store;
     this.dryRunPubkey = env.dryRunSolanaPubkey ?? "";
-    if (env.solanaPrivateKey) {
+    if (liveTradingEnabled() && env.solanaPrivateKey) {
       try {
         this.keypair = Keypair.fromSecretKey(bs58.decode(env.solanaPrivateKey));
       } catch {
@@ -236,7 +239,10 @@ export class SolanaExecutor implements Executor {
       };
     }
     const order = (await orderRes.json()) as JupiterOrder;
-    if (mentionsPump(order)) return { ok: false, error: "pump_fun: blocked (fail closed)" };
+    // Buys and the buy-side round-trip quote stay blocked. A sell of a token we already hold may exit through pump.fun.
+    if ((opts.priority ?? "buy") !== "sell" && mentionsPump(order)) {
+      return { ok: false, error: "pump_fun: blocked (fail closed)" };
+    }
     return { ok: true, order };
   }
 
@@ -655,18 +661,24 @@ export class SolanaExecutor implements Executor {
 
     const maxBps = this.cfg.filters.maxTopHolderBps ?? 0;
     if (maxBps > 0) {
+      let holderRpc = this.rpcUrl;
       let largest = await fetchLargestHolderAmount(this.rpcUrl, mint);
       if (largest.failed && this.secondaryRpc) {
         log.warn("primary top-holder lookup failed; trying the secondary RPC");
+        holderRpc = this.secondaryRpc;
         largest = await fetchLargestHolderAmount(this.secondaryRpc, mint);
       }
       let supply: bigint | null = null;
       if (finding.supply && /^\d+$/.test(finding.supply)) supply = BigInt(finding.supply);
+      const holders = largest.failed ? largest.holders : await annotateHolderOwners(holderRpc, largest.holders);
+      const picked = holderAmountsExcludingPools(holders, knownPoolHolderAddresses(mint));
       const judged = evaluateTopHolder({
         maxTopHolderBps: maxBps,
-        topAmount: largest.amount,
+        topAmount: largest.failed ? null : (picked?.top ?? largest.amount),
+        top10Amount: largest.failed ? null : (picked?.top10 ?? null),
+        maxTop10HolderBps: this.cfg.filters.maxTop10HolderBps ?? 0,
         supply,
-        fetchFailed: largest.failed,
+        fetchFailed: largest.failed || picked == null,
       });
       if (judged.blocked) {
         const hint = isPublicSolanaRpc(this.rpcUrl)
@@ -938,7 +950,9 @@ export class SolanaExecutor implements Executor {
         }
 
         const candidate = validated.tx;
-        const guarded = await this.guardSwapTx(candidate, undefined, [req.sellToken, req.buyToken]);
+        const guarded = await this.guardSwapTx(candidate, undefined, [req.sellToken, req.buyToken], {
+          allowPumpExit: side === "sell",
+        });
         if (!guarded.ok) {
           this.failPending(pendingId, guarded.error);
           return {
@@ -1337,6 +1351,7 @@ export class SolanaExecutor implements Executor {
     tx: VersionedTransaction,
     payer?: PublicKey,
     mints: string[] = [],
+    opts?: { allowPumpExit?: boolean },
   ): Promise<{ ok: true; accountKeys: import("@solana/web3.js").PublicKey[] } | { ok: false; error: string }> {
     const our = payer ?? this.keypair?.publicKey;
     if (!our) return { ok: false, error: "tx: no wallet" };
@@ -1366,6 +1381,7 @@ export class SolanaExecutor implements Executor {
       ourPubkey: our,
       allowlist: this.cfg.risk.solanaProgramAllowlist ?? [],
       mints,
+      allowPumpExit: opts?.allowPumpExit === true,
     });
   }
 

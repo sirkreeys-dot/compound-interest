@@ -5,6 +5,8 @@
 import { PublicKey } from "@solana/web3.js";
 import { fetchRetry, rpcConnection } from "../utils/http.js";
 import { log } from "../utils/logger.js";
+import { PUMP_FUN_PROGRAMS } from "./pump.js";
+import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, deriveAta } from "./simulateSwap.js";
 
 export type TokenSafetyMode = "block" | "warn" | "off";
 
@@ -181,6 +183,15 @@ export async function inspectSolanaMint(
               state?.olderTransferFee?.transferFeeBasisPoints ?? 0,
             );
             parsedFeeBps = Math.max(parsedFeeBps, bps);
+            const feeAuthority = (state as { transferFeeConfigAuthority?: string | null } | undefined)
+              ?.transferFeeConfigAuthority;
+            if (typeof feeAuthority === "string" && feeAuthority.length > 0) {
+              finding.warnings.push("Token-2022 transfer fee authority is active");
+              if (mode === "block") {
+                finding.blocked = true;
+                finding.blockReason = finding.blockReason ?? "transfer_fee_authority";
+              }
+            }
             const maxFee = opts.maxTransferFeeBps ?? 100;
             if (bps > maxFee) {
               finding.warnings.push(`transfer fee ${bps}bps > max ${maxFee}`);
@@ -217,9 +228,33 @@ export async function inspectSolanaMint(
               }
             }
           }
+          if (name === "pausable" || name === "pausableconfig" || name === "pausable_config") {
+            finding.warnings.push("Token-2022 pausable");
+            if (mode === "block") {
+              finding.blocked = true;
+              finding.blockReason = finding.blockReason ?? "pausable";
+            }
+          }
+          if (name === "mintcloseauthority" || name === "mint_close_authority") {
+            const close = (e.state as { closeAuthority?: string | null } | undefined)?.closeAuthority;
+            if (typeof close === "string" && close.length > 0) {
+              finding.warnings.push("Token-2022 mint close authority is active");
+              if (mode === "block") {
+                finding.blocked = true;
+                finding.blockReason = finding.blockReason ?? "mint_close_authority";
+              }
+            }
+          }
         }
         finding.transferFeeBps = parsedFeeBps;
       }
+    } else {
+      finding.warnings.push("mint account was not jsonParsed (fail closed)");
+      if (mode === "block") {
+        finding.blocked = true;
+        finding.blockReason = "inspect_failed";
+      }
+      return finding;
     }
 
     if (finding.freezeAuthority && blockFreeze) {
@@ -282,6 +317,9 @@ export function evaluateTopHolder(opts: {
   topAmount: bigint | null;
   supply: bigint | null;
   fetchFailed: boolean;
+  /** Sum of the largest wallets after pool accounts are removed. */
+  top10Amount?: bigint | null;
+  maxTop10HolderBps?: number;
 }): { blocked: boolean; detail: string } {
   if (!(opts.maxTopHolderBps > 0)) return { blocked: false, detail: "top holder check off" };
   if (opts.fetchFailed || opts.topAmount == null || opts.supply == null) {
@@ -295,7 +333,158 @@ export function evaluateTopHolder(opts: {
       detail: `top holder ${bps}bps > maxTopHolderBps ${opts.maxTopHolderBps}`,
     };
   }
+  if ((opts.maxTop10HolderBps ?? 0) > 0 && opts.top10Amount != null) {
+    const bps10 = holderConcentrationBps(opts.top10Amount, opts.supply);
+    if (bps10 == null) return { blocked: true, detail: "top 10 holder supply unusable (fail closed)" };
+    if (bps10 > opts.maxTop10HolderBps!) {
+      return {
+        blocked: true,
+        detail: `top 10 holders ${bps10}bps > maxTop10HolderBps ${opts.maxTop10HolderBps}`,
+      };
+    }
+  }
   return { blocked: false, detail: `top holder ${bps}bps` };
+}
+
+/** AMM programs and the Raydium vault authority. A token account they own is a pool, not a wallet. */
+export const KNOWN_AMM_OWNERS = [
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+  "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
+  "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+  "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1",
+] as const;
+
+const AMM_OWNERS = new Set<string>(KNOWN_AMM_OWNERS);
+
+export function isKnownPoolOwner(owner?: string | null, ownerProgram?: string | null): boolean {
+  if (owner != null && AMM_OWNERS.has(owner)) return true;
+  if (ownerProgram != null && AMM_OWNERS.has(ownerProgram)) return true;
+  return false;
+}
+
+/** Bonding-curve PDA and its token accounts. These are the pool, not a wallet. */
+export function knownPoolHolderAddresses(mint: string): Set<string> {
+  const out = new Set<string>();
+  try {
+    const mintPk = new PublicKey(mint);
+    const pump = new PublicKey(PUMP_FUN_PROGRAMS[0]);
+    const [curve] = PublicKey.findProgramAddressSync(
+      [Buffer.from("bonding-curve"), mintPk.toBuffer()],
+      pump,
+    );
+    out.add(curve.toBase58());
+    out.add(deriveAta(curve, mintPk, TOKEN_PROGRAM_ID).toBase58());
+    out.add(deriveAta(curve, mintPk, TOKEN_2022_PROGRAM_ID).toBase58());
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+/** Largest wallet balances after known pool accounts are removed. */
+export function holderAmountsExcludingPools(
+  holders: Array<{ address?: string; amount?: string; owner?: string; ownerProgram?: string }>,
+  exclude: ReadonlySet<string>,
+): { top: bigint; top10: bigint } | null {
+  const rows: bigint[] = [];
+  let sawAmount = false;
+  for (const holder of holders) {
+    if (holder.amount == null || !/^\d+$/.test(holder.amount)) continue;
+    sawAmount = true;
+    if (holder.address && exclude.has(holder.address)) continue;
+    if (isKnownPoolOwner(holder.owner, holder.ownerProgram)) continue;
+    rows.push(BigInt(holder.amount));
+  }
+  if (!sawAmount) return null;
+  rows.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+  let top10 = 0n;
+  for (const amount of rows.slice(0, 10)) top10 += amount;
+  return { top: rows[0] ?? 0n, top10 };
+}
+
+/** Read each token account's authority, then that authority's program. Read-only. */
+export async function annotateHolderOwners<T extends { address?: string }>(
+  rpcUrl: string,
+  holders: T[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<Array<T & { owner?: string; ownerProgram?: string }>> {
+  const addresses = holders.map((h) => h.address).filter((a): a is string => Boolean(a));
+  if (!addresses.length) return holders;
+  try {
+    const tokenAccounts = await fetchMultipleAccounts(rpcUrl, addresses, fetchImpl);
+    if (!tokenAccounts) return holders;
+    const owners = tokenAccounts.map((acc) => tokenAccountOwner(acc?.data ?? null));
+    const programs = await fetchMultipleAccounts(
+      rpcUrl,
+      owners.filter((o): o is string => Boolean(o)),
+      fetchImpl,
+    );
+    const programByOwner = new Map<string, string>();
+    if (programs) {
+      const wanted = owners.filter((o): o is string => Boolean(o));
+      wanted.forEach((owner, i) => {
+        const program = programs[i]?.program;
+        if (program) programByOwner.set(owner, program);
+      });
+    }
+    return holders.map((holder) => {
+      const idx = holder.address ? addresses.indexOf(holder.address) : -1;
+      const owner = idx >= 0 ? owners[idx] ?? undefined : undefined;
+      return { ...holder, owner, ownerProgram: owner ? programByOwner.get(owner) : undefined };
+    });
+  } catch {
+    return holders;
+  }
+}
+
+function tokenAccountOwner(data: Buffer | null): string | null {
+  if (!data || data.length < 64) return null;
+  try {
+    return new PublicKey(data.subarray(32, 64)).toBase58();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchMultipleAccounts(
+  rpcUrl: string,
+  addresses: string[],
+  fetchImpl: typeof fetch,
+): Promise<Array<{ program: string; data: Buffer | null } | null> | null> {
+  if (!addresses.length) return [];
+  const res = await fetchRetry(
+    rpcUrl,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getMultipleAccounts",
+        params: [addresses, { encoding: "base64" }],
+      }),
+    },
+    { timeoutMs: 12_000, retries: 0, fetchImpl },
+  );
+  if (!res.ok) return null;
+  const body = (await res.json()) as {
+    error?: unknown;
+    result?: { value?: Array<{ owner?: string; data?: [string, string] | string } | null> };
+  };
+  if (body.error || !body.result?.value) return null;
+  return body.result.value.map((row) => {
+    if (!row) return null;
+    const raw = Array.isArray(row.data) ? row.data[0] : row.data;
+    return {
+      program: row.owner ?? "",
+      data: raw ? Buffer.from(raw, "base64") : null,
+    };
+  });
 }
 
 /**
@@ -328,7 +517,11 @@ export async function fetchLargestHolderAmount(
   rpcUrl: string,
   mint: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ amount: bigint | null; failed: boolean }> {
+): Promise<{
+  amount: bigint | null;
+  failed: boolean;
+  holders: Array<{ address?: string; amount?: string }>;
+}> {
   try {
     const res = await fetchRetry(
       rpcUrl,
@@ -344,17 +537,18 @@ export async function fetchLargestHolderAmount(
       },
       { timeoutMs: 12_000, retries: 0, fetchImpl },
     );
-    if (!res.ok) return { amount: null, failed: true };
+    if (!res.ok) return { amount: null, failed: true, holders: [] };
     const body = (await res.json()) as {
       error?: { message?: string };
-      result?: { value?: Array<{ amount?: string }> };
+      result?: { value?: Array<{ address?: string; amount?: string }> };
     };
-    if (body.error) return { amount: null, failed: true };
-    const raw = body.result?.value?.[0]?.amount;
-    if (raw == null || !/^\d+$/.test(raw)) return { amount: null, failed: true };
-    return { amount: BigInt(raw), failed: false };
+    if (body.error) return { amount: null, failed: true, holders: [] };
+    const holders = body.result?.value ?? [];
+    const raw = holders[0]?.amount;
+    if (raw == null || !/^\d+$/.test(raw)) return { amount: null, failed: true, holders };
+    return { amount: BigInt(raw), failed: false, holders };
   } catch {
-    return { amount: null, failed: true };
+    return { amount: null, failed: true, holders: [] };
   }
 }
 

@@ -29,7 +29,7 @@ import {
 } from "../security/baseChecks.js";
 import { redactSecrets } from "../security/redact.js";
 import { validateZeroXQuote, ZEROX_ALLOWANCE_HOLDER_CANCUN } from "../security/zeroxTx.js";
-import { assertLiveAllowed } from "../security/dryRunGuard.js";
+import { assertLiveAllowed, liveTradingEnabled } from "../security/dryRunGuard.js";
 import type { Executor, SwapRequest, SwapResult } from "./types.js";
 
 const ZEROX = "https://api.0x.org";
@@ -71,15 +71,40 @@ export class BaseExecutor implements Executor {
     this.cfg = cfg;
     this.apiKey = env.zeroXApiKey;
     this.prices = prices;
-    if (env.basePrivateKey) {
+    this.publicClient = createPublicClient({
+      chain: base,
+      transport: http(env.baseRpcUrl, { timeout: 12_000, retryCount: 2, retryDelay: 300 }),
+    });
+    if (env.basePrivateKey && liveTradingEnabled()) {
       const pk = env.basePrivateKey.startsWith("0x")
         ? (env.basePrivateKey as Hex)
         : (`0x${env.basePrivateKey}` as Hex);
       this.account = privateKeyToAccount(pk);
-      this.publicClient = createPublicClient({
+      this.walletClient = createWalletClient({
+        account: this.account,
         chain: base,
-        transport: http(env.baseRpcUrl, { timeout: 12_000, retryCount: 2, retryDelay: 300 }),
+        transport: http(env.baseRpcUrl, { timeout: 12_000, retryCount: 0 }),
       });
+    } else if (env.basePrivateKey) {
+      const dryAccount = {
+        address: `0x${"11".repeat(20)}` as Address,
+        type: "local" as const,
+        publicKey: "0x",
+        source: "privateKey" as const,
+        sign: async () => {
+          throw new Error("DRY_RUN guard: refusing to build, sign, or send a transaction");
+        },
+        signMessage: async () => {
+          throw new Error("DRY_RUN guard: refusing to build, sign, or send a transaction");
+        },
+        signTransaction: async () => {
+          throw new Error("DRY_RUN guard: refusing to build, sign, or send a transaction");
+        },
+        signTypedData: async () => {
+          throw new Error("DRY_RUN guard: refusing to build, sign, or send a transaction");
+        },
+      };
+      this.account = dryAccount as unknown as ReturnType<typeof privateKeyToAccount>;
       this.walletClient = createWalletClient({
         account: this.account,
         chain: base,
@@ -87,10 +112,6 @@ export class BaseExecutor implements Executor {
       });
     } else {
       this.account = null;
-      this.publicClient = createPublicClient({
-        chain: base,
-        transport: http(env.baseRpcUrl, { timeout: 12_000, retryCount: 2, retryDelay: 300 }),
-      });
       this.walletClient = null;
     }
   }

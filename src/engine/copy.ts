@@ -39,6 +39,8 @@ interface EntryHold {
   spend: number;
   slot: boolean;
   cooldownTs: number;
+  /** Dollars of this hold already stored as a pending buy. */
+  pendingUsd: number;
 }
 
 /**
@@ -55,6 +57,8 @@ export class CopyEngine {
   /** Token keys whose lock this call stack already holds (the mutex is not reentrant). */
   private readonly heldTokens = new Set<string>();
   private reservedSpend = 0;
+  /** Pending-buy dollars already included in reservedSpend. */
+  private reservedPendingUsd = 0;
   private reservedSlots = 0;
   /** Mints with a buy currently inside handleAlert, including ones waiting on the lock. */
   private readonly mintBuys = new Set<string>();
@@ -123,14 +127,28 @@ export class CopyEngine {
     return `Close requested for ${matches.length} position(s) matching ${query}`;
   }
 
+  /** A booked loss feeds the consecutive streak and the cumulative cutoff. A zero does not reset the streak. */
+  private noteBookedLoss(pos: OpenPosition, lossUsd: number): void {
+    if (!(lossUsd < 0)) return;
+    this.watchlist.dropNegativeNow(this.env.dryRun || pos.isDryRun);
+    if (pos.traderUserId) {
+      this.watchlist.noteConsecutiveClose({
+        userId: pos.traderUserId,
+        handle: pos.traderHandle,
+        pnlUsd: lossUsd,
+      });
+    }
+  }
+
   async writeOffToken(query: string): Promise<string> {
     const matches = this.store.findOpenByTokenQuery(query, this.env.dryRun);
     if (!matches.length) return `No open position matching ${query}`;
     for (const pos of matches) {
       const key = tokenLockKey(pos.chain, pos.tokenAddress);
       await this.withToken(key, async () => {
-        this.store.markWrittenOff(pos.id, "manual_writeoff");
+        const loss = this.store.markWrittenOff(pos.id, "manual_writeoff");
         this.store.deleteSellRetry(pos.id);
+        if (loss != null && loss < 0) this.noteBookedLoss(pos, loss);
       });
     }
     return `Wrote off ${matches.length} position(s) matching ${query}. They no longer count toward maxOpenPositions.`;
@@ -305,7 +323,8 @@ export class CopyEngine {
     }
 
     const daily = this.store.getDaily();
-    const spent = dry ? daily.paperSpentUsd : daily.spentUsd;
+    const inflight = dry ? 0 : Math.max(0, this.store.unresolvedBuyUsd() - this.reservedPendingUsd);
+    const spent = (dry ? daily.paperSpentUsd : daily.spentUsd) + inflight;
     if (spent + this.reservedSpend + sizeUsd > this.cfg.risk.dailyBudgetUsd) {
       return {
         ok: false,
@@ -331,13 +350,17 @@ export class CopyEngine {
     this.cooldownHold.set(traderKey, now);
     return {
       ok: true,
-      hold: { traderKey, spend: sizeUsd, slot, cooldownTs: now },
+      hold: { traderKey, spend: sizeUsd, slot, cooldownTs: now, pendingUsd: 0 },
     };
   }
 
   private endEntry(hold: EntryHold, success: boolean, sizeUsd: number): void {
     if (hold.slot) this.reservedSlots = Math.max(0, this.reservedSlots - 1);
     if (hold.spend) this.reservedSpend = Math.max(0, this.reservedSpend - hold.spend);
+    if (hold.pendingUsd) {
+      this.reservedPendingUsd = Math.max(0, this.reservedPendingUsd - hold.pendingUsd);
+      hold.pendingUsd = 0;
+    }
     if (this.cooldownHold.get(hold.traderKey) === hold.cooldownTs) {
       this.cooldownHold.delete(hold.traderKey);
     }
@@ -369,13 +392,13 @@ export class CopyEngine {
 
     let opened = false;
     try {
-      opened = await this.executeBuy(alert, sizeUsd);
+      opened = await this.executeBuy(alert, sizeUsd, gate.hold);
     } finally {
       await this.budget.runExclusive(async () => this.endEntry(gate.hold, opened, sizeUsd));
     }
   }
 
-  private async executeBuy(alert: NormalizedAlert, sizeUsd: number): Promise<boolean> {
+  private async executeBuy(alert: NormalizedAlert, sizeUsd: number, hold?: EntryHold): Promise<boolean> {
     const dryRun = this.env.dryRun;
     log.info(
       `${dryRun ? "[DRY_RUN] " : ""}BUY $${sizeUsd} of ${alert.tokenSymbol} (${alert.tokenAddress}) on ${alert.chain} copying ${alert.traderHandle}`,
@@ -397,6 +420,10 @@ export class CopyEngine {
         buyToken: alert.tokenAddress,
         notes: "pre_broadcast",
       });
+      if (hold) {
+        hold.pendingUsd = sizeUsd;
+        this.reservedPendingUsd += sizeUsd;
+      }
     }
 
     const result = await this.exec.buy(alert.chain, {
@@ -737,6 +764,23 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
           log.warn(
             `Sell ${locked.tokenSymbol ?? locked.tokenAddress} signature still in flight — not signing the next slippage rung`,
           );
+          if (fraction < 0.999 && locked.quantityRaw && /^\d+$/.test(locked.quantityRaw) && /^\d+$/.test(sellRaw)) {
+            const qty = BigInt(locked.quantityRaw);
+            const inflightRaw = BigInt(sellRaw);
+            if (inflightRaw > 0n && inflightRaw < qty) {
+              const remainingRaw = (qty - inflightRaw).toString();
+              const remainingUsd = (locked.remainingUsd * Number(qty - inflightRaw)) / Number(qty);
+              const reservedUsd = locked.remainingUsd - remainingUsd;
+              if (this.store.reopenPartialRemainder(locked.id, remainingRaw, remainingUsd) && result?.pendingId) {
+                const notes = this.store.getPendingSwap(result.pendingId)?.notes ?? "";
+                if (!notes.includes("reserved_raw=")) {
+                  this.store.updatePendingSwap(result.pendingId, {
+                    notes: `${notes} reserved_raw=${sellRaw} reserved_usd=${reservedUsd}`.trim(),
+                  });
+                }
+              }
+            }
+          }
           return;
         }
         if (step === "retry-same-rung") {
@@ -771,7 +815,9 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
       return;
     }
 
-    const exitUsd = result.outUsd ?? locked.remainingUsd * fraction;
+    const quotedOut = result.outUsd;
+    const exitKnown = quotedOut != null && Number.isFinite(quotedOut);
+    const exitUsd = exitKnown ? quotedOut : 0;
     const costBasis = locked.remainingUsd * fraction;
     const pnl = exitUsd - costBasis;
     const fullyClosed = fraction >= 0.999 || sellRaw === locked.quantityRaw;
@@ -791,6 +837,7 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
       exitReason: `${reason}:${fractionMethod}`,
       exitUsd,
     });
+    if (result.pendingId) this.store.markPendingReconciled(result.pendingId, locked.id);
     this.store.addFillEconomics(locked.id, {
       usdOutDelta: exitUsd,
       solOutLamports: result.solOutLamports ?? null,

@@ -16,6 +16,8 @@ const cases: Case[] = [
   { field: "minLiquidityUsd", weaken: (c) => (c.filters.minLiquidityUsd = 0) },
   { field: "maxTopHolderBps", weaken: (c) => (c.filters.maxTopHolderBps = 0) },
   { field: "maxTopHolderBps", weaken: (c) => (c.filters.maxTopHolderBps = 10000) },
+  { field: "maxTop10HolderBps", weaken: (c) => (c.filters.maxTop10HolderBps = 0) },
+  { field: "maxTop10HolderBps", weaken: (c) => (c.filters.maxTop10HolderBps = 9501) },
   { field: "roundTripMaxLossBps", weaken: (c) => (c.filters.roundTripMaxLossBps = 0) },
   { field: "roundTripMaxLossBps", weaken: (c) => (c.filters.roundTripMaxLossBps = 2501) },
   { field: "tokenSafety", weaken: (c) => (c.filters.tokenSafety = "off") },
@@ -81,8 +83,8 @@ describe("live safety floor, one field at a time", () => {
       assert.match(message, new RegExp(entry.field), message);
       fields.add(entry.field);
     }
-    assert.equal(fields.size, 35);
-    assert.equal(cases.length, 46);
+    assert.equal(fields.size, 36);
+    assert.equal(cases.length, 48);
   });
 
   it("accepts fixedUsd 1 without weakening the floor", () => {

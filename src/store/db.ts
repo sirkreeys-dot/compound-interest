@@ -587,7 +587,86 @@ export class Store {
            )`,
       )
       .run() as { changes?: number };
-    return result.changes ?? 0;
+    const reopened = this.reopenPartialInFlight();
+    return (result.changes ?? 0) + reopened;
+  }
+
+  /**
+   * A partial sell that is still in flight must not leave the whole bag 'closing'.
+   * The in-flight raw stays reserved on the pending row. The remainder goes back to open.
+   */
+  private reopenPartialInFlight(): number {
+    const rows = this.db
+      .prepare(
+        `SELECT positions.id AS id, positions.quantity_raw AS qty, positions.remaining_usd AS usd,
+                p.id AS pending_id, p.in_amount_raw AS raw, p.notes AS notes
+         FROM positions
+         JOIN pending_swaps p ON p.position_id = positions.id
+         WHERE positions.status = 'closing'
+           AND p.side = 'sell'
+           AND p.status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')
+           AND p.in_amount_raw GLOB '[0-9]*'
+           AND positions.quantity_raw GLOB '[0-9]*'
+           AND CAST(p.in_amount_raw AS INTEGER) > 0
+           AND CAST(p.in_amount_raw AS INTEGER) < CAST(positions.quantity_raw AS INTEGER)`,
+      )
+      .all() as Array<{ id: string; qty: string; usd: number; pending_id: string; raw: string; notes: string | null }>;
+    const seen = new Set<string>();
+    let n = 0;
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const qty = BigInt(row.qty);
+      const inflight = BigInt(row.raw);
+      const remainingRaw = (qty - inflight).toString();
+      const remainingUsd = (Number(row.usd) * Number(qty - inflight)) / Number(qty);
+      if (!this.reopenPartialRemainder(row.id, remainingRaw, remainingUsd)) continue;
+      if (!(row.notes ?? "").includes("reserved_raw=")) {
+        const reservedUsd = (Number(row.usd) * Number(inflight)) / Number(qty);
+        this.updatePendingSwap(row.pending_id, {
+          notes: `${row.notes ?? ""} reserved_raw=${row.raw} reserved_usd=${reservedUsd}`.trim(),
+        });
+      }
+      n++;
+    }
+    return n;
+  }
+
+  /** Release a closing lock and keep only the bag that is not in an in-flight partial sell. */
+  reopenPartialRemainder(id: string, remainingRaw: string, remainingUsd: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE positions SET status = CASE WHEN is_dry_run = 1 THEN 'dry_open' ELSE 'open' END,
+           quantity_raw = ?, remaining_usd = ?
+         WHERE id = ? AND status = 'closing'`,
+      )
+      .run(remainingRaw, remainingUsd, id) as { changes?: number };
+    return (result.changes ?? 0) > 0;
+  }
+
+  /** Put reserved raw back when the in-flight partial sell did not land. */
+  restoreReservedRaw(id: string, raw: string, usd: number): void {
+    const pos = this.getPosition(id);
+    if (!pos || pos.status === "closed" || pos.status === "dry_closed" || pos.status === "written_off") return;
+    const cur = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
+    const add = /^\d+$/.test(raw) ? BigInt(raw) : 0n;
+    this.db
+      .prepare(`UPDATE positions SET quantity_raw = ?, remaining_usd = remaining_usd + ? WHERE id = ?`)
+      .run((cur + add).toString(), usd, id);
+  }
+
+  /** Today's unresolved buys. Older rows stay on disk but no longer reserve the daily budget. */
+  unresolvedBuyUsd(now = new Date()): number {
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString();
+    const row = this.db
+      .prepare(
+        `SELECT coalesce(sum(size_usd), 0) AS usd FROM pending_swaps
+         WHERE side = 'buy'
+           AND status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')
+           AND created_at >= ?`,
+      )
+      .get(start) as { usd: number };
+    return Number(row.usd) || 0;
   }
 
   /** Trust the wallet balance over a quoted fill. Scaled remaining USD keeps the next sell sized. */
@@ -649,15 +728,25 @@ export class Store {
     this.db.prepare(`UPDATE positions SET quote_failures = 0 WHERE id = ?`).run(id);
   }
 
-  markWrittenOff(id: string, reason: string): void {
-    this.db
+  /** Books the remaining cost basis as a realized loss. Returns that loss, or null if nothing changed. */
+  markWrittenOff(id: string, reason: string): number | null {
+    const pos = this.getPosition(id);
+    if (!pos || (pos.status !== "open" && pos.status !== "dry_open" && pos.status !== "closing")) return null;
+    const basis = pos.remainingUsd > 0 ? pos.remainingUsd : pos.sizeUsd > 0 ? pos.sizeUsd : 0;
+    const loss = -basis;
+    const result = this.db
       .prepare(
         `UPDATE positions
          SET status = CASE WHEN is_dry_run = 1 THEN 'dry_written_off' ELSE 'written_off' END,
-             exit_reason = ?, closed_at = ?, remaining_usd = remaining_usd
+             exit_reason = ?, closed_at = ?,
+             realized_pnl_usd = coalesce(realized_pnl_usd, 0) + ?
          WHERE id = ? AND status IN ('open','dry_open','closing')`,
       )
-      .run(reason, new Date().toISOString(), id);
+      .run(reason, new Date().toISOString(), loss, id) as { changes?: number };
+    if (!(result.changes && result.changes > 0)) return null;
+    if (pos.isDryRun) this.addPaperRealizedPnl(loss);
+    else this.addRealizedPnl(loss);
+    return loss;
   }
 
   mergeIntoPosition(
@@ -792,10 +881,10 @@ export class Store {
   ): { closes: number; wins: number; realizedPnlUsd: number } {
     const statuses =
       opts.book === "paper"
-        ? "('dry_closed')"
+        ? "('dry_closed','dry_written_off')"
         : opts.book === "live" || !opts.includeDryRun
-          ? "('closed')"
-          : "('closed','dry_closed')";
+          ? "('closed','written_off')"
+          : "('closed','dry_closed','written_off','dry_written_off')";
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS closes,
@@ -814,7 +903,9 @@ export class Store {
   }
 
   listTraderStats(includeDryRun: boolean): TraderStats[] {
-    const statuses = includeDryRun ? "('dry_closed')" : "('closed')";
+    const statuses = includeDryRun
+      ? "('dry_closed','dry_written_off')"
+      : "('closed','written_off')";
     const rows = this.db
       .prepare(
         `SELECT trader_user_id AS traderUserId,
@@ -959,8 +1050,9 @@ export class Store {
     expectedOutRaw?: string | null;
     notes?: string | null;
     positionId?: string | null;
+    createdAt?: string;
   }): void {
-    const now = new Date().toISOString();
+    const now = p.createdAt ?? new Date().toISOString();
     this.db
       .prepare(
         `INSERT INTO pending_swaps (

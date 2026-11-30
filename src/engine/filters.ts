@@ -198,7 +198,8 @@ export function evaluateAlert(alert: NormalizedAlert, ctx: FilterContext): Filte
     // (date = YYYY-MM-DD from toISOString). They reset at 00:00 UTC.
     // Dry-run does not inflate live spent_usd. Paper losses use a separate column.
     const daily = ctx.store.getDaily();
-    const spent = ctx.dryRun ? daily.paperSpentUsd : daily.spentUsd;
+    const inflight = ctx.dryRun ? 0 : ctx.store.unresolvedBuyUsd();
+    const spent = (ctx.dryRun ? daily.paperSpentUsd : daily.spentUsd) + inflight;
     if (spent + sizeUsd > ctx.cfg.risk.dailyBudgetUsd) {
       return {
         ok: false,

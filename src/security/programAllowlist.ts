@@ -74,6 +74,8 @@ export function inspectSwapInstructions(opts: {
   mints?: string[];
   /** Only a fee account we configured may receive a top-level platform fee. */
   platformFeeAccount?: string | null;
+  /** A sell of a token we already hold may exit through pump.fun. Buys stay blocked. */
+  allowPumpExit?: boolean;
 }): InspectTxOk | InspectTxErr {
   const allow = new Set(opts.allowlist.map((s) => s.trim()).filter(Boolean));
   if (!allow.size) return { ok: false, error: "tx: program allowlist is empty (fail closed)" };
@@ -102,12 +104,14 @@ export function inspectSwapInstructions(opts: {
       return { ok: false, error: `tx: program id index ${ix.programIdIndex} unresolved (fail closed)` };
     }
     const pid = program.toBase58();
-    if (!allow.has(pid)) {
+    const pumpExit = opts.allowPumpExit === true;
+    if (!allow.has(pid) && !(pumpExit && isPumpProgram(pid))) {
       return { ok: false, error: `tx: program ${pid} is not on the allowlist` };
     }
     if (
-      isPumpProgram(pid) ||
-      ix.accountKeyIndexes.some((idx) => isPumpProgram(opts.accountKeys[idx]?.toBase58()))
+      !pumpExit &&
+      (isPumpProgram(pid) ||
+        ix.accountKeyIndexes.some((idx) => isPumpProgram(opts.accountKeys[idx]?.toBase58())))
     ) {
       return { ok: false, error: "pump_fun: blocked (fail closed)" };
     }

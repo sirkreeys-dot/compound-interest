@@ -18,7 +18,7 @@ import { Store } from "./store/db.js";
 import type { NormalizedAlert } from "./types.js";
 import { KillSwitch } from "./utils/killswitch.js";
 import { log, setLogLevel } from "./utils/logger.js";
-import { assertHotWalletCeiling } from "./ops/wallet.js";
+import { assertHotWalletCeiling, readConfirmedSolLamports, tokenBalanceRaw } from "./ops/wallet.js";
 import { configureJupiterLimiter } from "./execution/jupiterLimit.js";
 
 async function main(): Promise<void> {
@@ -146,6 +146,34 @@ async function main(): Promise<void> {
   }
 
   // Resolve signed-but-unconfirmed swaps before reopening 'closing' rows.
+  const walletOwner = env.dryRun
+    ? (env.dryRunSolanaPubkey ?? "")
+    : (exec.solana?.walletPubkey() ?? "");
+  const getWalletTokenAmount = (mint: string) =>
+    tokenBalanceRaw({ rpcUrl: env.solanaRpcUrl, owner: walletOwner, mint });
+  const onRealizedLoss = (
+    pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean },
+    lossUsd: number,
+  ) => {
+    if (!(lossUsd < 0)) return;
+    watchlist.dropNegativeNow(env.dryRun || pos.isDryRun);
+    if (pos.traderUserId) {
+      watchlist.noteConsecutiveClose({
+        userId: pos.traderUserId,
+        handle: pos.traderHandle,
+        pnlUsd: lossUsd,
+      });
+    }
+  };
+  const getSolUsd = async () => {
+    try {
+      return (await exec.prices.getSolUsd()).usd;
+    } catch {
+      return null;
+    }
+  };
+  const getConfirmedSolLamports = (signature: string) =>
+    readConfirmedSolLamports(env.solanaRpcUrl, walletOwner, signature);
   try {
     const { reconcilePendingSwaps } = await import("./store/reconcilePending.js");
     await reconcilePendingSwaps({
@@ -155,6 +183,10 @@ async function main(): Promise<void> {
       tg,
       rpcUrl: env.solanaRpcUrl,
       allowLoopback: env.solanaAllowLoopback,
+      getWalletTokenAmount,
+      onRealizedLoss,
+      getSolUsd,
+      getConfirmedSolLamports,
     });
   } catch (e) {
     log.warn("Pending swap reconciliation failed", e);
@@ -270,6 +302,16 @@ async function main(): Promise<void> {
     onTrigger: async (pos, reason, _mark, fraction) => {
       await engine.closePosition(pos, reason, undefined, { fraction });
     },
+    onWrittenOff: (pos, lossUsd) => {
+      watchlist.dropNegativeNow(env.dryRun);
+      if (pos.traderUserId && lossUsd < 0) {
+        watchlist.noteConsecutiveClose({
+          userId: pos.traderUserId,
+          handle: pos.traderHandle,
+          pnlUsd: lossUsd,
+        });
+      }
+    },
   });
 
   const retryTimer = setInterval(() => {
@@ -280,7 +322,17 @@ async function main(): Promise<void> {
   const pendingTimer = setInterval(() => {
     void import("./store/reconcilePending.js")
       .then(({ reconcilePendingSwaps }) =>
-        reconcilePendingSwaps({ store, env, cfg, tg, rpcUrl: env.solanaRpcUrl }),
+        reconcilePendingSwaps({
+          store,
+          env,
+          cfg,
+          tg,
+          rpcUrl: env.solanaRpcUrl,
+          getWalletTokenAmount,
+          onRealizedLoss,
+          getSolUsd,
+          getConfirmedSolLamports,
+        }),
       )
       .catch((e) => {
         log.warn(`pending recheck failed: ${e instanceof Error ? e.message : String(e)}`);

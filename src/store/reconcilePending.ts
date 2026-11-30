@@ -32,6 +32,12 @@ export async function reconcilePendingSwaps(opts: {
   ) => Promise<Array<{ confirmationStatus?: string | null; err?: unknown } | null>>;
   /** On-chain token balance. Quote amounts are not used when this is absent. */
   getWalletTokenAmount?: (mint: string) => Promise<string | null>;
+  /** A reconciled sell whose exit USD was unknown. Loss is negative. */
+  onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+  /** Lamports of SOL the wallet received on this confirmed signature. Read-only. */
+  getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+  /** SOL price used to value those lamports or the quoted out amount. */
+  getSolUsd?: () => Promise<number | null>;
   /** True while the stored blockhash can still land. */
   isBlockhashValid?: (blockhash: string) => Promise<boolean>;
   getBlockHeight?: () => Promise<number>;
@@ -181,22 +187,31 @@ async function reconcileOne(
     getWalletTokenAmount?: (mint: string) => Promise<string | null>;
     isBlockhashValid?: (blockhash: string) => Promise<boolean>;
     getBlockHeight?: () => Promise<number>;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
   },
 ): Promise<"resolved" | "unresolved"> {
   if (row.status === "failed" || row.status === "expired") return "resolved";
 
   if (!row.txSignature) {
-    const note = row.notes?.includes("requestId=")
-      ? row.notes
-      : "no signature or request id on disk";
+    const notesNow = row.notes ?? "";
+    if (notesNow.includes("pre_broadcast")) {
+      const ageMs = Date.now() - Date.parse(row.createdAt);
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 60_000) return "unresolved";
+    }
+    const base = notesNow.trim().length > 0 ? notesNow : "no signature or request id on disk";
+    const already = base.includes("presign_alerted");
     opts.store.updatePendingSwap(row.id, {
       status: "unresolved",
       error: "startup: not proven safe — no signature to check",
-      notes: note,
+      notes: already ? base : `${base} presign_alerted`.trim(),
     });
-    await opts.tg.send(
-      `<b>⚠️ Pending ${row.side} not proven safe</b>\nid=<code>${row.id}</code>\nNo signature was stored before broadcast. Check the wallet before trading again.`,
-    );
+    if (!already) {
+      await opts.tg.send(
+        `<b>⚠️ Pending ${row.side} not proven safe</b>\nid=<code>${row.id}</code>\nNo signature was stored before broadcast. Check the wallet before trading again.`,
+      );
+    }
     return "unresolved";
   }
 
@@ -229,10 +244,12 @@ async function reconcileOne(
   }
 
   const already = row.status === "unknown";
+  const kept = row.notes ?? "";
+  const mark = "recheck later — do not retry";
   opts.store.updatePendingSwap(row.id, {
     status: "unknown",
     error: "signature not final and blockhash may still be valid",
-    notes: "recheck later — do not retry",
+    notes: kept.includes(mark) ? kept : `${kept} ${mark}`.trim(),
   });
   if (!already) {
     await opts.tg.send(
@@ -243,6 +260,14 @@ async function reconcileOne(
 }
 
 function releaseForRetry(store: Store, row: PendingSwap): void {
+  const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
+  const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "0");
+  if (row.positionId && reservedRaw) {
+    store.restoreReservedRaw(row.positionId, reservedRaw, Number.isFinite(reservedUsd) ? reservedUsd : 0);
+    store.updatePendingSwap(row.id, {
+      notes: (row.notes ?? "").replace(/reserved_raw=\d+/g, "").replace(/reserved_usd=[0-9.]+/g, "").trim(),
+    });
+  }
   if (row.side !== "sell" || !row.positionId) return;
   const stillInFlight = store.listUnresolvedPending().some(
     (p) => p.id !== row.id && p.positionId === row.positionId && p.txSignature,
@@ -258,6 +283,9 @@ async function applyConfirmed(
     store: Store;
     tg: TelegramNotifier;
     getWalletTokenAmount?: (mint: string) => Promise<string | null>;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
   },
 ): Promise<boolean> {
   const mint = row.side === "sell" ? row.sellToken ?? row.tokenAddress : row.tokenAddress;
@@ -270,17 +298,22 @@ async function applyConfirmed(
   }
   const walletAmt = opts.getWalletTokenAmount ? await opts.getWalletTokenAmount(mint) : null;
   if (walletAmt == null || !/^\d+$/.test(walletAmt)) {
+    const balanceMsg = "confirmed signature but wallet balance was not read — quote amount was not trusted";
+    const already = row.error === balanceMsg || (row.notes ?? "").includes("balance_alerted");
     opts.store.updatePendingSwap(row.id, {
       status: "unknown",
-      error: "confirmed signature but wallet balance was not read — quote amount was not trusted",
+      error: balanceMsg,
+      notes: already ? row.notes : `${row.notes ?? ""} balance_alerted`.trim(),
     });
-    await opts.tg.send(
-      `<b>⚠️ Confirmed ${row.side} needs a wallet balance</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>`,
-    );
+    if (!already) {
+      await opts.tg.send(
+        `<b>⚠️ Confirmed ${row.side} needs a wallet balance</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>`,
+      );
+    }
     return false;
   }
 
-  if (row.side === "sell") return applyConfirmedSell(row, walletAmt, opts);
+  if (row.side === "sell") return await applyConfirmedSell(row, walletAmt, opts);
   return applyConfirmedBuy(row, walletAmt, opts);
 }
 
@@ -340,11 +373,61 @@ function applyConfirmedBuy(
   }
 }
 
-function applyConfirmedSell(
+/** SOL received on the confirmed signature, otherwise the quoted out amount. Null when neither can be valued. */
+async function knownConfirmedExitUsd(
+  row: PendingSwap,
+  opts: {
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
+  },
+): Promise<number | null> {
+  let lamports: bigint | null = null;
+  if (row.txSignature && opts.getConfirmedSolLamports) {
+    try {
+      lamports = await opts.getConfirmedSolLamports(row.txSignature);
+    } catch {
+      lamports = null;
+    }
+  }
+  if (!(lamports != null && lamports > 0n) && row.expectedOutRaw && /^\d+$/.test(row.expectedOutRaw)) {
+    lamports = BigInt(row.expectedOutRaw);
+  }
+  if (!(lamports != null && lamports > 0n) || !opts.getSolUsd) return null;
+  let solUsd: number | null = null;
+  try {
+    solUsd = await opts.getSolUsd();
+  } catch {
+    solUsd = null;
+  }
+  if (!(solUsd != null && solUsd > 0) || !Number.isFinite(solUsd)) return null;
+  return (Number(lamports) / 1_000_000_000) * solUsd;
+}
+
+function bookRealized(
+  opts: {
+    store: Store;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+  },
+  pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean },
+  pnl: number,
+): void {
+  if (!Number.isFinite(pnl) || pnl === 0) return;
+  if (pos.isDryRun) opts.store.addPaperRealizedPnl(pnl);
+  else opts.store.addRealizedPnl(pnl);
+  if (pnl < 0) opts.onRealizedLoss?.(pos, pnl);
+}
+
+async function applyConfirmedSell(
   row: PendingSwap,
   walletAmt: string,
-  opts: { store: Store; tg: TelegramNotifier },
-): boolean {
+  opts: {
+    store: Store;
+    tg: TelegramNotifier;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
+  },
+): Promise<boolean> {
   const pos = row.positionId
     ? opts.store.getPosition(row.positionId)
     : opts.store.findOpenByTraderToken(
@@ -360,24 +443,68 @@ function applyConfirmedSell(
     opts.store.markPendingReconciled(row.id, pos.id);
     return true;
   }
+  const exitUsd = await knownConfirmedExitUsd(row, opts);
   if (walletAmt === "0") {
+    const basis = pos.remainingUsd > 0 ? pos.remainingUsd : 0;
+    const pnl = exitUsd != null ? exitUsd - basis : -basis;
     opts.store.applyPartialClose(pos.id, {
       soldRaw: pos.quantityRaw ?? "0",
       remainingRaw: "0",
       remainingUsd: 0,
-      realizedPnlUsd: 0,
+      realizedPnlUsd: pnl,
       fullyClosed: true,
       isDryRun: pos.isDryRun,
       exitReason: "reconcile_wallet",
-      exitUsd: 0,
+      exitUsd: exitUsd ?? 0,
       txExit: row.txSignature ?? undefined,
     });
+    bookRealized(opts, pos, pnl);
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);
-    const remaining =
-      prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
-    opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);
+    const reservedRawText = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
+    const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
+    if (prev > 0n && reservedRawText && Number.isFinite(reservedUsd) && reservedUsd > 0) {
+      const originalRaw = prev + BigInt(reservedRawText);
+      if (next <= originalRaw) {
+        const originalUsd = pos.remainingUsd + reservedUsd;
+        const sold = originalRaw - next;
+        const costSold = (originalUsd * Number(sold)) / Number(originalRaw);
+        const pnl = exitUsd != null ? exitUsd - costSold : -costSold;
+        opts.store.applyPartialClose(pos.id, {
+          soldRaw: sold.toString(),
+          remainingRaw: walletAmt,
+          remainingUsd: Math.max(0, originalUsd - costSold),
+          realizedPnlUsd: pnl,
+          fullyClosed: next === 0n,
+          isDryRun: pos.isDryRun,
+          exitReason: "reconcile_wallet",
+          exitUsd: exitUsd ?? 0,
+          txExit: row.txSignature ?? undefined,
+        });
+        bookRealized(opts, pos, pnl);
+      } else {
+        opts.store.syncPositionToWallet(pos.id, walletAmt, pos.remainingUsd);
+      }
+    } else if (prev > 0n && next < prev) {
+      const costSold = (pos.remainingUsd * Number(prev - next)) / Number(prev);
+      const pnl = exitUsd != null ? exitUsd - costSold : -costSold;
+      opts.store.applyPartialClose(pos.id, {
+        soldRaw: (prev - next).toString(),
+        remainingRaw: walletAmt,
+        remainingUsd: Math.max(0, pos.remainingUsd - costSold),
+        realizedPnlUsd: pnl,
+        fullyClosed: false,
+        isDryRun: pos.isDryRun,
+        exitReason: "reconcile_wallet",
+        exitUsd: exitUsd ?? 0,
+        txExit: row.txSignature ?? undefined,
+      });
+      bookRealized(opts, pos, pnl);
+    } else {
+      const remaining = prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
+      opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);
+    }
   }
   opts.store.markPendingReconciled(row.id, pos.id);
   void opts.tg.send(

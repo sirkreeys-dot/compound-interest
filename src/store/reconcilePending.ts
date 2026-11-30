@@ -195,17 +195,23 @@ async function reconcileOne(
   if (row.status === "failed" || row.status === "expired") return "resolved";
 
   if (!row.txSignature) {
-    const note = row.notes?.includes("requestId=")
-      ? row.notes
-      : "no signature or request id on disk";
+    const notesNow = row.notes ?? "";
+    if (notesNow.includes("pre_broadcast")) {
+      const ageMs = Date.now() - Date.parse(row.createdAt);
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 60_000) return "unresolved";
+    }
+    const base = notesNow.trim().length > 0 ? notesNow : "no signature or request id on disk";
+    const already = base.includes("presign_alerted");
     opts.store.updatePendingSwap(row.id, {
       status: "unresolved",
       error: "startup: not proven safe — no signature to check",
-      notes: note,
+      notes: already ? base : `${base} presign_alerted`.trim(),
     });
-    await opts.tg.send(
-      `<b>⚠️ Pending ${row.side} not proven safe</b>\nid=<code>${row.id}</code>\nNo signature was stored before broadcast. Check the wallet before trading again.`,
-    );
+    if (!already) {
+      await opts.tg.send(
+        `<b>⚠️ Pending ${row.side} not proven safe</b>\nid=<code>${row.id}</code>\nNo signature was stored before broadcast. Check the wallet before trading again.`,
+      );
+    }
     return "unresolved";
   }
 

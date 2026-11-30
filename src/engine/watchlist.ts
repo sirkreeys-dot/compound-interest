@@ -326,6 +326,15 @@ export class Watchlist {
       }
     } else {
       next = await this.fetchLeaderboardTop();
+      if (next.length === 0 && prev.length > 0) {
+        log.warn(
+          `Leaderboard refresh (${reason}) returned no traders; keeping ${prev.length} active`,
+        );
+        this.switchHooks.notify?.(
+          `<b>Leaderboard empty</b>\nKept the previous ${prev.length} trader(s). Copying was not paused.`,
+        );
+        return { added: [], removed: [], current: prev };
+      }
     }
 
     this.ranked = next.map((t) => ({ ...t }));

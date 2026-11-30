@@ -34,6 +34,10 @@ export async function reconcilePendingSwaps(opts: {
   getWalletTokenAmount?: (mint: string) => Promise<string | null>;
   /** A reconciled sell whose exit USD was unknown. Loss is negative. */
   onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+  /** Lamports of SOL the wallet received on this confirmed signature. Read-only. */
+  getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+  /** SOL price used to value those lamports or the quoted out amount. */
+  getSolUsd?: () => Promise<number | null>;
   /** True while the stored blockhash can still land. */
   isBlockhashValid?: (blockhash: string) => Promise<boolean>;
   getBlockHeight?: () => Promise<number>;
@@ -184,6 +188,8 @@ async function reconcileOne(
     isBlockhashValid?: (blockhash: string) => Promise<boolean>;
     getBlockHeight?: () => Promise<number>;
     onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
   },
 ): Promise<"resolved" | "unresolved"> {
   if (row.status === "failed" || row.status === "expired") return "resolved";
@@ -270,6 +276,8 @@ async function applyConfirmed(
     tg: TelegramNotifier;
     getWalletTokenAmount?: (mint: string) => Promise<string | null>;
     onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
   },
 ): Promise<boolean> {
   const mint = row.side === "sell" ? row.sellToken ?? row.tokenAddress : row.tokenAddress;
@@ -297,7 +305,7 @@ async function applyConfirmed(
     return false;
   }
 
-  if (row.side === "sell") return applyConfirmedSell(row, walletAmt, opts);
+  if (row.side === "sell") return await applyConfirmedSell(row, walletAmt, opts);
   return applyConfirmedBuy(row, walletAmt, opts);
 }
 
@@ -357,15 +365,61 @@ function applyConfirmedBuy(
   }
 }
 
-function applyConfirmedSell(
+/** SOL received on the confirmed signature, otherwise the quoted out amount. Null when neither can be valued. */
+async function knownConfirmedExitUsd(
+  row: PendingSwap,
+  opts: {
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
+  },
+): Promise<number | null> {
+  let lamports: bigint | null = null;
+  if (row.txSignature && opts.getConfirmedSolLamports) {
+    try {
+      lamports = await opts.getConfirmedSolLamports(row.txSignature);
+    } catch {
+      lamports = null;
+    }
+  }
+  if (!(lamports != null && lamports > 0n) && row.expectedOutRaw && /^\d+$/.test(row.expectedOutRaw)) {
+    lamports = BigInt(row.expectedOutRaw);
+  }
+  if (!(lamports != null && lamports > 0n) || !opts.getSolUsd) return null;
+  let solUsd: number | null = null;
+  try {
+    solUsd = await opts.getSolUsd();
+  } catch {
+    solUsd = null;
+  }
+  if (!(solUsd != null && solUsd > 0) || !Number.isFinite(solUsd)) return null;
+  return (Number(lamports) / 1_000_000_000) * solUsd;
+}
+
+function bookRealized(
+  opts: {
+    store: Store;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+  },
+  pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean },
+  pnl: number,
+): void {
+  if (!Number.isFinite(pnl) || pnl === 0) return;
+  if (pos.isDryRun) opts.store.addPaperRealizedPnl(pnl);
+  else opts.store.addRealizedPnl(pnl);
+  if (pnl < 0) opts.onRealizedLoss?.(pos, pnl);
+}
+
+async function applyConfirmedSell(
   row: PendingSwap,
   walletAmt: string,
   opts: {
     store: Store;
     tg: TelegramNotifier;
     onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+    getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
+    getSolUsd?: () => Promise<number | null>;
   },
-): boolean {
+): Promise<boolean> {
   const pos = row.positionId
     ? opts.store.getPosition(row.positionId)
     : opts.store.findOpenByTraderToken(
@@ -381,31 +435,44 @@ function applyConfirmedSell(
     opts.store.markPendingReconciled(row.id, pos.id);
     return true;
   }
+  const exitUsd = await knownConfirmedExitUsd(row, opts);
   if (walletAmt === "0") {
     const basis = pos.remainingUsd > 0 ? pos.remainingUsd : 0;
-    const loss = -basis;
+    const pnl = exitUsd != null ? exitUsd - basis : -basis;
     opts.store.applyPartialClose(pos.id, {
       soldRaw: pos.quantityRaw ?? "0",
       remainingRaw: "0",
       remainingUsd: 0,
-      realizedPnlUsd: loss,
+      realizedPnlUsd: pnl,
       fullyClosed: true,
       isDryRun: pos.isDryRun,
       exitReason: "reconcile_wallet",
-      exitUsd: 0,
+      exitUsd: exitUsd ?? 0,
       txExit: row.txSignature ?? undefined,
     });
-    if (loss < 0) {
-      if (pos.isDryRun) opts.store.addPaperRealizedPnl(loss);
-      else opts.store.addRealizedPnl(loss);
-      opts.onRealizedLoss?.(pos, loss);
-    }
+    bookRealized(opts, pos, pnl);
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);
-    const remaining =
-      prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
-    opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);
+    if (prev > 0n && next < prev) {
+      const costSold = (pos.remainingUsd * Number(prev - next)) / Number(prev);
+      const pnl = exitUsd != null ? exitUsd - costSold : -costSold;
+      opts.store.applyPartialClose(pos.id, {
+        soldRaw: (prev - next).toString(),
+        remainingRaw: walletAmt,
+        remainingUsd: Math.max(0, pos.remainingUsd - costSold),
+        realizedPnlUsd: pnl,
+        fullyClosed: false,
+        isDryRun: pos.isDryRun,
+        exitReason: "reconcile_wallet",
+        exitUsd: exitUsd ?? 0,
+        txExit: row.txSignature ?? undefined,
+      });
+      bookRealized(opts, pos, pnl);
+    } else {
+      const remaining = prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
+      opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);
+    }
   }
   opts.store.markPendingReconciled(row.id, pos.id);
   void opts.tg.send(

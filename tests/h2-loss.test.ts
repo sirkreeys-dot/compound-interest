@@ -10,6 +10,7 @@ import type { ExecutionRouter } from "../src/execution/index.js";
 import type { SwapResult } from "../src/execution/types.js";
 import { TelegramNotifier } from "../src/notify/telegram.js";
 import { reconcilePendingSwaps } from "../src/store/reconcilePending.js";
+import { lamportsReceivedByOwner } from "../src/ops/wallet.js";
 import { Store } from "../src/store/db.js";
 import type { NormalizedAlert, OpenPosition } from "../src/types.js";
 import { KillSwitch } from "../src/utils/killswitch.js";
@@ -188,6 +189,122 @@ describe("H2 realized losses", () => {
     assert.equal(store.getPosition("r1")!.realizedPnlUsd, -2);
     assert.equal(store.getDaily().realizedPnlUsd, -2);
     assert.deepEqual(losses, [-2]);
+    store.close();
+  });
+
+  it("values a confirmed sell from the SOL received, then the quote", async () => {
+    const owner = "owner";
+    assert.equal(
+      lamportsReceivedByOwner({
+        owner,
+        accountKeys: [owner],
+        preBalances: [1_000_000_000],
+        postBalances: [1_400_000_000],
+        feeLamports: 5_000,
+      }),
+      400_005_000n,
+    );
+    const dir = path.join(tmp, "proceeds");
+    fs.rmSync(dir, { recursive: true, force: true });
+    const store = new Store(dir);
+    const cfg = loadAppConfig(path.join(root, "config.example.yaml"));
+    store.insertPosition({ ...bag("r2"), status: "open", isDryRun: false });
+    store.insertPendingSwap({
+      id: "sell-sol",
+      chain: "solana",
+      side: "sell",
+      tokenAddress: MINT,
+      sellToken: MINT,
+      sizeUsd: 2,
+      positionId: "r2",
+      expectedOutRaw: "500000000",
+    });
+    store.updatePendingSwap("sell-sol", { status: "broadcast", txSignature: "sig-sol", blockhash: "bh" });
+    const losses: number[] = [];
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [{ confirmationStatus: "finalized", err: null }],
+      getWalletTokenAmount: async () => "0",
+      getConfirmedSolLamports: async () => 1_000_000_000n,
+      getSolUsd: async () => 2,
+      onRealizedLoss: (_pos, loss) => losses.push(loss),
+    });
+    assert.equal(store.getPosition("r2")!.realizedPnlUsd, 0);
+    assert.equal(store.getDaily().realizedPnlUsd, 0);
+    assert.deepEqual(losses, []);
+    store.close();
+
+    const dirQuote = path.join(tmp, "quote");
+    fs.rmSync(dirQuote, { recursive: true, force: true });
+    const quoted = new Store(dirQuote);
+    quoted.insertPosition({ ...bag("r3"), status: "open", isDryRun: false });
+    quoted.insertPendingSwap({
+      id: "sell-quote",
+      chain: "solana",
+      side: "sell",
+      tokenAddress: MINT,
+      sellToken: MINT,
+      sizeUsd: 2,
+      positionId: "r3",
+      expectedOutRaw: "500000000",
+    });
+    quoted.updatePendingSwap("sell-quote", { status: "broadcast", txSignature: "sig-quote", blockhash: "bh" });
+    const quoteLosses: number[] = [];
+    await reconcilePendingSwaps({
+      store: quoted,
+      env: env(dirQuote),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [{ confirmationStatus: "confirmed", err: null }],
+      getWalletTokenAmount: async () => "0",
+      getConfirmedSolLamports: async () => null,
+      getSolUsd: async () => 2,
+      onRealizedLoss: (_pos, loss) => quoteLosses.push(loss),
+    });
+    assert.equal(quoted.getPosition("r3")!.realizedPnlUsd, -1);
+    assert.deepEqual(quoteLosses, [-1]);
+    quoted.close();
+  });
+
+  it("books a reconciled partial sell in proportion to the tokens sold", async () => {
+    const dir = path.join(tmp, "partial");
+    fs.rmSync(dir, { recursive: true, force: true });
+    const store = new Store(dir);
+    const cfg = loadAppConfig(path.join(root, "config.example.yaml"));
+    store.insertPosition({ ...bag("p1"), status: "open", isDryRun: false, quantityRaw: "100", remainingUsd: 2 });
+    store.insertPendingSwap({
+      id: "sell-part",
+      chain: "solana",
+      side: "sell",
+      tokenAddress: MINT,
+      sellToken: MINT,
+      sizeUsd: 1,
+      positionId: "p1",
+    });
+    store.updatePendingSwap("sell-part", { status: "broadcast", txSignature: "sig-part", blockhash: "bh" });
+    const losses: number[] = [];
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [{ confirmationStatus: "finalized", err: null }],
+      getWalletTokenAmount: async () => "50",
+      onRealizedLoss: (_pos, loss) => losses.push(loss),
+    });
+    const pos = store.getPosition("p1")!;
+    assert.equal(pos.quantityRaw, "50");
+    assert.equal(pos.remainingUsd, 1);
+    assert.equal(pos.realizedPnlUsd, -1);
+    assert.equal(store.getDaily().realizedPnlUsd, -1);
+    assert.deepEqual(losses, [-1]);
+    assert.equal(pos.status, "open");
     store.close();
   });
 });

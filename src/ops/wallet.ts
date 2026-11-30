@@ -5,6 +5,56 @@ type TokenAccountPage = {
   value: Array<{ account: { data: Buffer } }>;
 };
 
+/**
+ * SOL that landed in `owner` for one confirmed transaction.
+ * The fee payer's balance already had the fee removed, so the fee is added back.
+ */
+export function lamportsReceivedByOwner(opts: {
+  owner: string;
+  accountKeys: string[];
+  preBalances: Array<number | bigint>;
+  postBalances: Array<number | bigint>;
+  feeLamports: number | bigint;
+}): bigint | null {
+  const i = opts.accountKeys.indexOf(opts.owner);
+  if (i < 0) return null;
+  const pre = BigInt(opts.preBalances[i] ?? 0);
+  const post = BigInt(opts.postBalances[i] ?? 0);
+  const fee = i === 0 ? BigInt(opts.feeLamports) : 0n;
+  const received = post - pre + fee;
+  return received > 0n ? received : null;
+}
+
+/** Read-only. Lamports of SOL this owner received on a confirmed signature. */
+export async function readConfirmedSolLamports(
+  rpcUrl: string,
+  owner: string,
+  signature: string,
+): Promise<bigint | null> {
+  if (!rpcUrl || !owner || !signature) return null;
+  try {
+    const tx = await rpcConnection(rpcUrl).getTransaction(signature, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (!tx?.meta) return null;
+    const message = tx.transaction.message as {
+      staticAccountKeys?: { toBase58(): string }[];
+      accountKeys?: { toBase58(): string }[];
+    };
+    const keys = (message.staticAccountKeys ?? message.accountKeys ?? []).map((k) => k.toBase58());
+    return lamportsReceivedByOwner({
+      owner,
+      accountKeys: keys,
+      preBalances: tx.meta.preBalances,
+      postBalances: tx.meta.postBalances,
+      feeLamports: tx.meta.fee,
+    });
+  } catch {
+    return null;
+  }
+}
+
 /** Sum of raw token units for `mint` held by `owner`. Read-only. Null if the account cannot be read. */
 export async function tokenBalanceRaw(opts: {
   rpcUrl: string;

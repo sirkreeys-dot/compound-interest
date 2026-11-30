@@ -307,4 +307,52 @@ describe("H2 realized losses", () => {
     assert.equal(pos.status, "open");
     store.close();
   });
+
+  it("books the reserved slice when a partial sell already reduced the position", async () => {
+    const dir = path.join(tmp, "reserved-slice");
+    fs.rmSync(dir, { recursive: true, force: true });
+    const store = new Store(dir);
+    const cfg = loadAppConfig(path.join(root, "config.example.yaml"));
+    store.insertPosition({
+      ...bag("slice"),
+      status: "open",
+      isDryRun: false,
+      quantityRaw: "60",
+      remainingUsd: 1.2,
+    });
+    store.insertPendingSwap({
+      id: "sell-slice",
+      chain: "solana",
+      side: "sell",
+      tokenAddress: MINT,
+      sellToken: MINT,
+      sizeUsd: 0.8,
+      positionId: "slice",
+      expectedOutRaw: "250000000",
+      notes: "reserved_raw=40 reserved_usd=0.8",
+    });
+    store.updatePendingSwap("sell-slice", { status: "broadcast", txSignature: "sig-slice", blockhash: "bh" });
+    const losses: number[] = [];
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [{ confirmationStatus: "finalized", err: null }],
+      getWalletTokenAmount: async () => "60",
+      getConfirmedSolLamports: async () => null,
+      getSolUsd: async () => 2,
+      onRealizedLoss: (_pos, loss) => losses.push(loss),
+    });
+    const pos = store.getPosition("slice")!;
+    assert.equal(pos.quantityRaw, "60");
+    assert.ok(Math.abs(pos.remainingUsd - 1.2) < 1e-9);
+    assert.ok(Math.abs((pos.realizedPnlUsd ?? 0) - -0.3) < 1e-9);
+    assert.ok(Math.abs(store.getDaily().realizedPnlUsd - -0.3) < 1e-9);
+    assert.equal(losses.length, 1);
+    assert.ok(Math.abs(losses[0]! - -0.3) < 1e-9);
+    assert.equal(store.getPendingSwap("sell-slice")!.status, "reconciled");
+    store.close();
+  });
 });

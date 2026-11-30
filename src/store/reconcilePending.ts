@@ -474,6 +474,26 @@ async function applyConfirmedSell(
         txExit: row.txSignature ?? undefined,
       });
       bookRealized(opts, pos, pnl);
+    } else if (prev > 0n && next === prev) {
+      const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
+      const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
+      if (reservedRaw && Number.isFinite(reservedUsd) && reservedUsd > 0) {
+        const pnl = exitUsd != null ? exitUsd - reservedUsd : -reservedUsd;
+        opts.store.applyPartialClose(pos.id, {
+          soldRaw: reservedRaw,
+          remainingRaw: walletAmt,
+          remainingUsd: pos.remainingUsd,
+          realizedPnlUsd: pnl,
+          fullyClosed: false,
+          isDryRun: pos.isDryRun,
+          exitReason: "reconcile_wallet",
+          exitUsd: exitUsd ?? 0,
+          txExit: row.txSignature ?? undefined,
+        });
+        bookRealized(opts, pos, pnl);
+      } else {
+        opts.store.syncPositionToWallet(pos.id, walletAmt, pos.remainingUsd);
+      }
     } else {
       const remaining = prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
       opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);

@@ -229,6 +229,7 @@ describe("pending ledger + reconcile", () => {
       side: "buy",
       tokenAddress: "6863YfxMrFZhKidtv7oCcfoL2s6hvnfp7cSnBoKMp1dP",
       sizeUsd: 2,
+      createdAt: new Date(Date.now() - 120_000).toISOString(),
     });
     store.insertPendingSwap({
       id: "need-recover",

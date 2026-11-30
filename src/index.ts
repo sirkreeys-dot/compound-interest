@@ -5,6 +5,7 @@ import {
   loadEnv,
 } from "./config.js";
 import { CopyEngine } from "./engine/copy.js";
+import { recordRealizedLoss } from "./engine/bookedLoss.js";
 import { restBuyIsStale } from "./engine/filters.js";
 import { shouldPollRest } from "./engine/polling.js";
 import { startPositionReconcileLoop } from "./engine/reconcilePositions.js";
@@ -156,15 +157,7 @@ async function main(): Promise<void> {
     pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean },
     lossUsd: number,
   ) => {
-    if (!(lossUsd < 0)) return;
-    watchlist.dropNegativeNow(env.dryRun || pos.isDryRun);
-    if (pos.traderUserId) {
-      watchlist.noteConsecutiveClose({
-        userId: pos.traderUserId,
-        handle: pos.traderHandle,
-        pnlUsd: lossUsd,
-      });
-    }
+    recordRealizedLoss(watchlist, env.dryRun || pos.isDryRun, pos, lossUsd);
   };
   const getSolUsd = async () => {
     try {
@@ -310,14 +303,7 @@ async function main(): Promise<void> {
       await engine.closePosition(pos, reason, undefined, { fraction });
     },
     onWrittenOff: (pos, lossUsd) => {
-      watchlist.dropNegativeNow(env.dryRun);
-      if (pos.traderUserId && lossUsd < 0) {
-        watchlist.noteConsecutiveClose({
-          userId: pos.traderUserId,
-          handle: pos.traderHandle,
-          pnlUsd: lossUsd,
-        });
-      }
+      recordRealizedLoss(watchlist, env.dryRun, pos, lossUsd);
     },
   });
 

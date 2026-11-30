@@ -8,6 +8,7 @@ import type { KillSwitch } from "../utils/killswitch.js";
 import type { TelegramNotifier } from "../notify/telegram.js";
 import type { Watchlist } from "./watchlist.js";
 import type { FomoRestClient } from "../fomo/client.js";
+import { recordRealizedLoss } from "./bookedLoss.js";
 import { evaluateAlert } from "./filters.js";
 import { findTraderTokenAmount, mapTraderSellToOurFraction, resolveSellFraction } from "./sellFraction.js";
 import { batchSellKey, buysSuppressedBySameBatch, tokenLockKey } from "./batch.js";
@@ -127,19 +128,6 @@ export class CopyEngine {
     return `Close requested for ${matches.length} position(s) matching ${query}`;
   }
 
-  /** A booked loss feeds the consecutive streak and the cumulative cutoff. A zero does not reset the streak. */
-  private noteBookedLoss(pos: OpenPosition, lossUsd: number): void {
-    if (!(lossUsd < 0)) return;
-    this.watchlist.dropNegativeNow(this.env.dryRun || pos.isDryRun);
-    if (pos.traderUserId) {
-      this.watchlist.noteConsecutiveClose({
-        userId: pos.traderUserId,
-        handle: pos.traderHandle,
-        pnlUsd: lossUsd,
-      });
-    }
-  }
-
   async writeOffToken(query: string): Promise<string> {
     const matches = this.store.findOpenByTokenQuery(query, this.env.dryRun);
     if (!matches.length) return `No open position matching ${query}`;
@@ -148,7 +136,9 @@ export class CopyEngine {
       await this.withToken(key, async () => {
         const loss = this.store.markWrittenOff(pos.id, "manual_writeoff");
         this.store.deleteSellRetry(pos.id);
-        if (loss != null && loss < 0) this.noteBookedLoss(pos, loss);
+        if (loss != null) {
+          recordRealizedLoss(this.watchlist, this.env.dryRun || pos.isDryRun, pos, loss);
+        }
       });
     }
     return `Wrote off ${matches.length} position(s) matching ${query}. They no longer count toward maxOpenPositions.`;

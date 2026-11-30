@@ -197,8 +197,10 @@ async function reconcileOne(
 
   if (!row.txSignature) {
     const notesNow = row.notes ?? "";
-    // pre_broadcast is the buy still inside executeBuy. Status, not a clock, decides.
-    if (row.status === "pending_broadcast" && notesNow.includes("pre_broadcast")) return "unresolved";
+    if (notesNow.includes("pre_broadcast")) {
+      const ageMs = Date.now() - Date.parse(row.createdAt);
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 60_000) return "unresolved";
+    }
     const base = notesNow.trim().length > 0 ? notesNow : "no signature or request id on disk";
     const already = base.includes("presign_alerted");
     opts.store.updatePendingSwap(row.id, {

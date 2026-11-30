@@ -125,6 +125,54 @@ describe("C1 program allowlist and instruction decode", () => {
     assert.equal(mentionsPump({ routePlan: [{ swapInfo: { label: "Whirlpool" } }] }), false);
   });
 
+  it("allows pump.fun on a sell transaction and still blocks it on a buy", () => {
+    const payer = Keypair.generate();
+    const jup = new PublicKey("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4");
+    const pumpAmm = new PublicKey("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA");
+    const tx = v0(
+      payer,
+      new TransactionInstruction({
+        programId: jup,
+        keys: [{ pubkey: pumpAmm, isSigner: false, isWritable: false }],
+        data: Buffer.from([1]),
+      }),
+    );
+    const keys = accountKeysFromLoadedMessage(tx, [])!;
+    const sell = inspectSwapInstructions({
+      tx,
+      accountKeys: keys,
+      ourPubkey: payer.publicKey,
+      allowlist: allow,
+      allowPumpExit: true,
+    });
+    assert.equal(sell.ok, true);
+    const buy = inspectSwapInstructions({
+      tx,
+      accountKeys: keys,
+      ourPubkey: payer.publicKey,
+      allowlist: allow,
+    });
+    assert.equal(buy.ok, false);
+    if (!buy.ok) assert.match(buy.error, /pump_fun: blocked/);
+    const curve = v0(
+      payer,
+      new TransactionInstruction({
+        programId: new PublicKey("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"),
+        keys: [],
+        data: Buffer.from([0]),
+      }),
+    );
+    const curveKeys = accountKeysFromLoadedMessage(curve, [])!;
+    const curveSell = inspectSwapInstructions({
+      tx: curve,
+      accountKeys: curveKeys,
+      ourPubkey: payer.publicKey,
+      allowlist: allow,
+      allowPumpExit: true,
+    });
+    assert.equal(curveSell.ok, true);
+  });
+
   it("rejects Approve and a second required signer", () => {
     assert.equal(FORBIDDEN_TOKEN_DISCRIMINATORS.has(4), true);
     const payer = Keypair.generate();

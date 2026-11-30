@@ -946,7 +946,9 @@ export class SolanaExecutor implements Executor {
         }
 
         const candidate = validated.tx;
-        const guarded = await this.guardSwapTx(candidate, undefined, [req.sellToken, req.buyToken]);
+        const guarded = await this.guardSwapTx(candidate, undefined, [req.sellToken, req.buyToken], {
+          allowPumpExit: side === "sell",
+        });
         if (!guarded.ok) {
           this.failPending(pendingId, guarded.error);
           return {
@@ -1345,6 +1347,7 @@ export class SolanaExecutor implements Executor {
     tx: VersionedTransaction,
     payer?: PublicKey,
     mints: string[] = [],
+    opts?: { allowPumpExit?: boolean },
   ): Promise<{ ok: true; accountKeys: import("@solana/web3.js").PublicKey[] } | { ok: false; error: string }> {
     const our = payer ?? this.keypair?.publicKey;
     if (!our) return { ok: false, error: "tx: no wallet" };
@@ -1374,6 +1377,7 @@ export class SolanaExecutor implements Executor {
       ourPubkey: our,
       allowlist: this.cfg.risk.solanaProgramAllowlist ?? [],
       mints,
+      allowPumpExit: opts?.allowPumpExit === true,
     });
   }
 

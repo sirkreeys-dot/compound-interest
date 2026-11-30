@@ -21,7 +21,13 @@ export function lamportsReceivedByOwner(opts: {
   const pre = BigInt(opts.preBalances[i] ?? 0);
   const post = BigInt(opts.postBalances[i] ?? 0);
   const fee = i === 0 ? BigInt(opts.feeLamports) : 0n;
-  const received = post - pre + fee;
+  let received = post - pre + fee;
+  for (let j = 0; j < opts.accountKeys.length; j++) {
+    if (j === i) continue;
+    const before = BigInt(opts.preBalances[j] ?? 0);
+    const after = BigInt(opts.postBalances[j] ?? 0);
+    if (before > 0n && after === 0n) received -= before;
+  }
   return received > 0n ? received : null;
 }
 

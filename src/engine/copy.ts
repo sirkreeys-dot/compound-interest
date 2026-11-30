@@ -123,14 +123,28 @@ export class CopyEngine {
     return `Close requested for ${matches.length} position(s) matching ${query}`;
   }
 
+  /** A booked loss feeds the consecutive streak and the cumulative cutoff. A zero does not reset the streak. */
+  private noteBookedLoss(pos: OpenPosition, lossUsd: number): void {
+    if (!(lossUsd < 0)) return;
+    this.watchlist.dropNegativeNow(this.env.dryRun || pos.isDryRun);
+    if (pos.traderUserId) {
+      this.watchlist.noteConsecutiveClose({
+        userId: pos.traderUserId,
+        handle: pos.traderHandle,
+        pnlUsd: lossUsd,
+      });
+    }
+  }
+
   async writeOffToken(query: string): Promise<string> {
     const matches = this.store.findOpenByTokenQuery(query, this.env.dryRun);
     if (!matches.length) return `No open position matching ${query}`;
     for (const pos of matches) {
       const key = tokenLockKey(pos.chain, pos.tokenAddress);
       await this.withToken(key, async () => {
-        this.store.markWrittenOff(pos.id, "manual_writeoff");
+        const loss = this.store.markWrittenOff(pos.id, "manual_writeoff");
         this.store.deleteSellRetry(pos.id);
+        if (loss != null && loss < 0) this.noteBookedLoss(pos, loss);
       });
     }
     return `Wrote off ${matches.length} position(s) matching ${query}. They no longer count toward maxOpenPositions.`;
@@ -789,7 +803,9 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
       return;
     }
 
-    const exitUsd = result.outUsd ?? locked.remainingUsd * fraction;
+    const quotedOut = result.outUsd;
+    const exitKnown = quotedOut != null && Number.isFinite(quotedOut);
+    const exitUsd = exitKnown ? quotedOut : 0;
     const costBasis = locked.remainingUsd * fraction;
     const pnl = exitUsd - costBasis;
     const fullyClosed = fraction >= 0.999 || sellRaw === locked.quantityRaw;

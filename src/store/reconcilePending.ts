@@ -32,6 +32,8 @@ export async function reconcilePendingSwaps(opts: {
   ) => Promise<Array<{ confirmationStatus?: string | null; err?: unknown } | null>>;
   /** On-chain token balance. Quote amounts are not used when this is absent. */
   getWalletTokenAmount?: (mint: string) => Promise<string | null>;
+  /** A reconciled sell whose exit USD was unknown. Loss is negative. */
+  onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
   /** True while the stored blockhash can still land. */
   isBlockhashValid?: (blockhash: string) => Promise<boolean>;
   getBlockHeight?: () => Promise<number>;
@@ -181,6 +183,7 @@ async function reconcileOne(
     getWalletTokenAmount?: (mint: string) => Promise<string | null>;
     isBlockhashValid?: (blockhash: string) => Promise<boolean>;
     getBlockHeight?: () => Promise<number>;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
   },
 ): Promise<"resolved" | "unresolved"> {
   if (row.status === "failed" || row.status === "expired") return "resolved";
@@ -266,6 +269,7 @@ async function applyConfirmed(
     store: Store;
     tg: TelegramNotifier;
     getWalletTokenAmount?: (mint: string) => Promise<string | null>;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
   },
 ): Promise<boolean> {
   const mint = row.side === "sell" ? row.sellToken ?? row.tokenAddress : row.tokenAddress;
@@ -356,7 +360,11 @@ function applyConfirmedBuy(
 function applyConfirmedSell(
   row: PendingSwap,
   walletAmt: string,
-  opts: { store: Store; tg: TelegramNotifier },
+  opts: {
+    store: Store;
+    tg: TelegramNotifier;
+    onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
+  },
 ): boolean {
   const pos = row.positionId
     ? opts.store.getPosition(row.positionId)
@@ -374,17 +382,24 @@ function applyConfirmedSell(
     return true;
   }
   if (walletAmt === "0") {
+    const basis = pos.remainingUsd > 0 ? pos.remainingUsd : 0;
+    const loss = -basis;
     opts.store.applyPartialClose(pos.id, {
       soldRaw: pos.quantityRaw ?? "0",
       remainingRaw: "0",
       remainingUsd: 0,
-      realizedPnlUsd: 0,
+      realizedPnlUsd: loss,
       fullyClosed: true,
       isDryRun: pos.isDryRun,
       exitReason: "reconcile_wallet",
       exitUsd: 0,
       txExit: row.txSignature ?? undefined,
     });
+    if (loss < 0) {
+      if (pos.isDryRun) opts.store.addPaperRealizedPnl(loss);
+      else opts.store.addRealizedPnl(loss);
+      opts.onRealizedLoss?.(pos, loss);
+    }
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);

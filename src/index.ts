@@ -276,6 +276,16 @@ async function main(): Promise<void> {
     onTrigger: async (pos, reason, _mark, fraction) => {
       await engine.closePosition(pos, reason, undefined, { fraction });
     },
+    onWrittenOff: (pos, lossUsd) => {
+      watchlist.dropNegativeNow(env.dryRun);
+      if (pos.traderUserId && lossUsd < 0) {
+        watchlist.noteConsecutiveClose({
+          userId: pos.traderUserId,
+          handle: pos.traderHandle,
+          pnlUsd: lossUsd,
+        });
+      }
+    },
   });
 
   const retryTimer = setInterval(() => {

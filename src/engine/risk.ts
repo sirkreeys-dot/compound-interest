@@ -26,6 +26,7 @@ export function startTpSlLoop(opts: {
   dryRun: boolean;
   onTrigger: TpSlHandler;
   tg?: TelegramNotifier;
+  onWrittenOff?: (pos: OpenPosition, lossUsd: number) => void;
 }): NodeJS.Timeout {
   const ms = opts.cfg.poll.tpSlCheckIntervalSec * 1000;
   let running = false;
@@ -45,6 +46,7 @@ export async function runTpSlPass(opts: {
   dryRun: boolean;
   onTrigger: TpSlHandler;
   tg?: TelegramNotifier;
+  onWrittenOff?: (pos: OpenPosition, lossUsd: number) => void;
 }): Promise<void> {
   const sl = opts.cfg.risk.stopLossPct;
   const trail = opts.cfg.risk.trailingStopPct;
@@ -119,7 +121,12 @@ export async function runTpSlPass(opts: {
 }
 
 function noteQuoteFailure(
-  opts: { cfg: AppConfig; store: Store; tg?: TelegramNotifier },
+  opts: {
+    cfg: AppConfig;
+    store: Store;
+    tg?: TelegramNotifier;
+    onWrittenOff?: (pos: OpenPosition, lossUsd: number) => void;
+  },
   pos: OpenPosition,
   detail: string,
 ): void {
@@ -129,7 +136,8 @@ function noteQuoteFailure(
     `TP/SL quote failed for ${pos.tokenSymbol ?? pos.id} (${n}/${limit}): ${detail}`,
   );
   if (shouldWriteOffQuoteFailures(n, limit)) {
-    opts.store.markWrittenOff(pos.id, `quote_failures:${n}`);
+    const loss = opts.store.markWrittenOff(pos.id, `quote_failures:${n}`);
+    if (loss != null && loss < 0) opts.onWrittenOff?.(pos, loss);
     log.warn(
       `Wrote off ${pos.tokenSymbol ?? pos.tokenAddress} after ${n} failed price fetches — no longer counts toward maxOpenPositions`,
     );

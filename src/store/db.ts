@@ -726,15 +726,25 @@ export class Store {
     this.db.prepare(`UPDATE positions SET quote_failures = 0 WHERE id = ?`).run(id);
   }
 
-  markWrittenOff(id: string, reason: string): void {
-    this.db
+  /** Books the remaining cost basis as a realized loss. Returns that loss, or null if nothing changed. */
+  markWrittenOff(id: string, reason: string): number | null {
+    const pos = this.getPosition(id);
+    if (!pos || (pos.status !== "open" && pos.status !== "dry_open" && pos.status !== "closing")) return null;
+    const basis = pos.remainingUsd > 0 ? pos.remainingUsd : pos.sizeUsd > 0 ? pos.sizeUsd : 0;
+    const loss = -basis;
+    const result = this.db
       .prepare(
         `UPDATE positions
          SET status = CASE WHEN is_dry_run = 1 THEN 'dry_written_off' ELSE 'written_off' END,
-             exit_reason = ?, closed_at = ?, remaining_usd = remaining_usd
+             exit_reason = ?, closed_at = ?,
+             realized_pnl_usd = coalesce(realized_pnl_usd, 0) + ?
          WHERE id = ? AND status IN ('open','dry_open','closing')`,
       )
-      .run(reason, new Date().toISOString(), id);
+      .run(reason, new Date().toISOString(), loss, id) as { changes?: number };
+    if (!(result.changes && result.changes > 0)) return null;
+    if (pos.isDryRun) this.addPaperRealizedPnl(loss);
+    else this.addRealizedPnl(loss);
+    return loss;
   }
 
   mergeIntoPosition(
@@ -869,10 +879,10 @@ export class Store {
   ): { closes: number; wins: number; realizedPnlUsd: number } {
     const statuses =
       opts.book === "paper"
-        ? "('dry_closed')"
+        ? "('dry_closed','dry_written_off')"
         : opts.book === "live" || !opts.includeDryRun
-          ? "('closed')"
-          : "('closed','dry_closed')";
+          ? "('closed','written_off')"
+          : "('closed','dry_closed','written_off','dry_written_off')";
     const row = this.db
       .prepare(
         `SELECT COUNT(*) AS closes,
@@ -891,7 +901,9 @@ export class Store {
   }
 
   listTraderStats(includeDryRun: boolean): TraderStats[] {
-    const statuses = includeDryRun ? "('dry_closed')" : "('closed')";
+    const statuses = includeDryRun
+      ? "('dry_closed','dry_written_off')"
+      : "('closed','written_off')";
     const rows = this.db
       .prepare(
         `SELECT trader_user_id AS traderUserId,

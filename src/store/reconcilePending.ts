@@ -11,6 +11,7 @@ import { log } from "../utils/logger.js";
 import { isLoopbackRpc, rpcConnection } from "../utils/http.js";
 import { redactSecrets } from "../security/redact.js";
 import type { PendingSwap, Store } from "./db.js";
+import { readReserved, stripReserved } from "./reservedNotes.js";
 import { randomUUID } from "node:crypto";
 
 export type PendingOutcome = "confirmed" | "failed" | "expired" | "unknown";
@@ -41,6 +42,8 @@ export async function reconcilePendingSwaps(opts: {
   /** True while the stored blockhash can still land. */
   isBlockhashValid?: (blockhash: string) => Promise<boolean>;
   getBlockHeight?: () => Promise<number>;
+  /** Buys executeBuy is inside right now. Startup passes an empty set. */
+  inProgressIds?: ReadonlySet<string>;
 }): Promise<{ resolved: number; unresolved: number }> {
   const rows = opts.store.listUnresolvedPending();
   if (!rows.length) return { resolved: 0, unresolved: 0 };
@@ -190,20 +193,25 @@ async function reconcileOne(
     onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
     getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
     getSolUsd?: () => Promise<number | null>;
+    /** Buys executeBuy is inside right now. Startup passes an empty set. */
+    inProgressIds?: ReadonlySet<string>;
   },
 ): Promise<"resolved" | "unresolved"> {
   if (row.status === "failed" || row.status === "expired") return "resolved";
 
   if (!row.txSignature) {
     const notesNow = row.notes ?? "";
-    if (notesNow.includes("pre_broadcast")) {
+    if (opts.inProgressIds) {
+      if (opts.inProgressIds.has(row.id)) return "unresolved";
+    } else if (notesNow.includes("pre_broadcast")) {
       const ageMs = Date.now() - Date.parse(row.createdAt);
       if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 60_000) return "unresolved";
     }
     const base = notesNow.trim().length > 0 ? notesNow : "no signature or request id on disk";
     const already = base.includes("presign_alerted");
+    const neverSent = opts.inProgressIds != null && row.side === "buy" && notesNow.includes("pre_broadcast");
     opts.store.updatePendingSwap(row.id, {
-      status: "unresolved",
+      status: neverSent ? "failed" : "unresolved",
       error: "startup: not proven safe — no signature to check",
       notes: already ? base : `${base} presign_alerted`.trim(),
     });
@@ -260,13 +268,10 @@ async function reconcileOne(
 }
 
 function releaseForRetry(store: Store, row: PendingSwap): void {
-  const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
-  const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "0");
-  if (row.positionId && reservedRaw) {
-    store.restoreReservedRaw(row.positionId, reservedRaw, Number.isFinite(reservedUsd) ? reservedUsd : 0);
-    store.updatePendingSwap(row.id, {
-      notes: (row.notes ?? "").replace(/reserved_raw=\d+/g, "").replace(/reserved_usd=[0-9.]+/g, "").trim(),
-    });
+  const reserved = readReserved(row.notes);
+  if (row.positionId && reserved.raw) {
+    store.restoreReservedRaw(row.positionId, reserved.raw, reserved.usd);
+    store.updatePendingSwap(row.id, { notes: stripReserved(row.notes) });
   }
   if (row.side !== "sell" || !row.positionId) return;
   const stillInFlight = store.listUnresolvedPending().some(
@@ -414,7 +419,7 @@ function bookRealized(
   if (!Number.isFinite(pnl) || pnl === 0) return;
   if (pos.isDryRun) opts.store.addPaperRealizedPnl(pnl);
   else opts.store.addRealizedPnl(pnl);
-  if (pnl < 0) opts.onRealizedLoss?.(pos, pnl);
+  opts.onRealizedLoss?.(pos, pnl);
 }
 
 async function applyConfirmedSell(
@@ -462,12 +467,11 @@ async function applyConfirmedSell(
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);
-    const reservedRawText = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
-    const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
-    if (prev > 0n && reservedRawText && Number.isFinite(reservedUsd) && reservedUsd > 0) {
-      const originalRaw = prev + BigInt(reservedRawText);
+    const reserved = readReserved(row.notes);
+    if (prev > 0n && reserved.raw && reserved.usd > 0) {
+      const originalRaw = prev + BigInt(reserved.raw);
       if (next <= originalRaw) {
-        const originalUsd = pos.remainingUsd + reservedUsd;
+        const originalUsd = pos.remainingUsd + reserved.usd;
         const sold = originalRaw - next;
         const costSold = (originalUsd * Number(sold)) / Number(originalRaw);
         const pnl = exitUsd != null ? exitUsd - costSold : -costSold;

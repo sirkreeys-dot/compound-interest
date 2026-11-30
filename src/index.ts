@@ -180,6 +180,7 @@ async function main(): Promise<void> {
       onRealizedLoss,
       getSolUsd,
       getConfirmedSolLamports,
+      inProgressIds: engine.inProgressBuyIds(),
     });
   } catch (e) {
     log.warn("Pending swap reconciliation failed", e);
@@ -318,6 +319,7 @@ async function main(): Promise<void> {
           onRealizedLoss,
           getSolUsd,
           getConfirmedSolLamports,
+          inProgressIds: engine.inProgressBuyIds(),
         }),
       )
       .catch((e) => {

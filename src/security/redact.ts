@@ -2,9 +2,23 @@
  * Strip secrets from strings before logs / Telegram / errors.
  * Never log raw private keys, API keys, or bot tokens.
  */
+const rememberedUrls: string[] = [];
+
+/** Exact configured RPC URLs, so a key in an unusual path still gets stripped. */
+export function rememberSecretUrl(url: string | null | undefined): void {
+  const trimmed = url?.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
+  if (!rememberedUrls.includes(trimmed)) rememberedUrls.push(trimmed);
+  rememberedUrls.sort((a, b) => b.length - a.length);
+}
+
+export function clearRememberedUrlsForTests(): void {
+  rememberedUrls.length = 0;
+}
+
 export function redactSecrets(input: string): string {
   if (!input) return input;
-  return (
+  let out = (
     input
       // FOMO / generic query key=
       .replace(/([?&](?:key|api_key|apikey|access_token)=)[^&\s"'`]+/gi, "$1[REDACTED]")
@@ -30,4 +44,8 @@ export function redactSecrets(input: string): string {
           : url,
       )
   );
+  for (const url of rememberedUrls) {
+    if (out.includes(url)) out = out.split(url).join("[REDACTED_URL]");
+  }
+  return out;
 }

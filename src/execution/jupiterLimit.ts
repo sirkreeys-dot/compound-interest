@@ -213,6 +213,7 @@ export async function jupiterFetch(
   }
   const load = (async () => {
     const attempts = opts.retry429 === false ? 1 : RATE_LIMIT_ATTEMPTS;
+    const execute = /\/execute(?:\?|$)/.test(input);
     let last: Response | null = null;
     for (let attempt = 0; attempt < attempts; attempt++) {
       await limiter.acquire(opts.priority);
@@ -221,7 +222,7 @@ export async function jupiterFetch(
         { ...init, method, headers },
         {
           timeoutMs: opts.timeoutMs ?? QUOTE_TIMEOUT_MS,
-          retries: 2,
+          retries: execute ? 0 : 2,
           fetchImpl: opts.fetchImpl,
           retry429: false,
         },

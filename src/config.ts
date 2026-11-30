@@ -7,6 +7,7 @@ import { z } from "zod";
 import { OVERHEAD_HARD_CAP_LAMPORTS } from "./security/overhead.js";
 import { DEFAULT_SOLANA_PROGRAM_ALLOWLIST } from "./security/programAllowlist.js";
 import type { AppConfig, LeaderboardWindow, TraderSource } from "./types.js";
+import { rememberSecretUrl } from "./security/redact.js";
 import { log } from "./utils/logger.js";
 
 dotenv.config();
@@ -223,7 +224,7 @@ export function loadEnv(): EnvConfig {
   const topN = process.env.LEADERBOARD_TOP_N?.trim();
   const refresh = process.env.LEADERBOARD_REFRESH_HOURS?.trim();
   const source = process.env.TRADER_SOURCE?.trim().toLowerCase();
-  return {
+  const env: EnvConfig = {
     fomoApiKey: process.env.FOMO_API_KEY?.trim() ?? "",
     dryRun: envBool(process.env.DRY_RUN, true),
     solanaRpcUrl: process.env.SOLANA_RPC_URL ?? "https://api.mainnet-beta.solana.com",
@@ -251,6 +252,10 @@ export function loadEnv(): EnvConfig {
     leaderboardRefreshHours: refresh ? Number(refresh) : undefined,
     enabledChains: parseEnabledChains(process.env.ENABLED_CHAINS),
   };
+  rememberSecretUrl(env.solanaRpcUrl);
+  rememberSecretUrl(env.solanaRpcUrlSecondary);
+  rememberSecretUrl(env.baseRpcUrl);
+  return env;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -315,6 +320,9 @@ export function weakenedSafetySettings(cfg: AppConfig): string[] {
   }
   if (cfg.sizing.maxUsdPerTrade > 5) {
     weakened.push(`maxUsdPerTrade ${cfg.sizing.maxUsdPerTrade} > 5`);
+  }
+  if (!(cfg.sizing.maxUsdPerToken > 0) || cfg.sizing.maxUsdPerToken > 5) {
+    weakened.push(`maxUsdPerToken ${cfg.sizing.maxUsdPerToken} outside 1..5`);
   }
   if (cfg.risk.dailyBudgetUsd > 40) {
     weakened.push(`dailyBudgetUsd ${cfg.risk.dailyBudgetUsd} > 40`);

@@ -15,6 +15,8 @@ export function lamportsReceivedByOwner(opts: {
   preBalances: Array<number | bigint>;
   postBalances: Array<number | bigint>;
   feeLamports: number | bigint;
+  /** When set, only these accounts' closed rent is removed. Omit to keep the older all-accounts behaviour. */
+  ownedAccountKeys?: string[];
 }): bigint | null {
   const i = opts.accountKeys.indexOf(opts.owner);
   if (i < 0) return null;
@@ -22,8 +24,11 @@ export function lamportsReceivedByOwner(opts: {
   const post = BigInt(opts.postBalances[i] ?? 0);
   const fee = i === 0 ? BigInt(opts.feeLamports) : 0n;
   let received = post - pre + fee;
+  const owned = opts.ownedAccountKeys ? new Set(opts.ownedAccountKeys) : null;
   for (let j = 0; j < opts.accountKeys.length; j++) {
     if (j === i) continue;
+    const key = opts.accountKeys[j];
+    if (owned && (key == null || !owned.has(key))) continue;
     const before = BigInt(opts.preBalances[j] ?? 0);
     const after = BigInt(opts.postBalances[j] ?? 0);
     if (before > 0n && after === 0n) received -= before;
@@ -49,12 +54,21 @@ export async function readConfirmedSolLamports(
       accountKeys?: { toBase58(): string }[];
     };
     const keys = (message.staticAccountKeys ?? message.accountKeys ?? []).map((k) => k.toBase58());
+    const owned = new Set<string>([owner]);
+    const pres = tx.meta.preTokenBalances ?? [];
+    for (const bal of pres) {
+      if (bal.owner === owner) {
+        const key = keys[bal.accountIndex];
+        if (key) owned.add(key);
+      }
+    }
     return lamportsReceivedByOwner({
       owner,
       accountKeys: keys,
       preBalances: tx.meta.preBalances,
       postBalances: tx.meta.postBalances,
       feeLamports: tx.meta.fee,
+      ownedAccountKeys: [...owned],
     });
   } catch {
     return null;

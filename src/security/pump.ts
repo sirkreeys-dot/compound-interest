@@ -10,9 +10,28 @@ export function isPumpProgram(id: string | null | undefined): boolean {
   return id != null && PUMP.has(id);
 }
 
-/** Route labels, AMM keys, and simulation logs (`Program <id> invoke`). */
+const PUMP_LABEL = /pump\.fun|pumpswap/i;
+
+/** Route labels only. A token name or symbol is not a route. */
+function labelMentionsPump(value: unknown): boolean {
+  if (typeof value === "string") return PUMP_LABEL.test(value);
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => !!item && typeof item === "object" && labelMentionsPump(item));
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (typeof child === "string") {
+      if (/^(label|amm|ammName)$/i.test(key) && PUMP_LABEL.test(child)) return true;
+    } else if (labelMentionsPump(child)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Program ids anywhere, plus route labels. Simulation logs carry the program id. */
 export function mentionsPump(value: unknown): boolean {
   const text = typeof value === "string" ? value : JSON.stringify(value ?? "");
   if (PUMP_FUN_PROGRAMS.some((id) => text.includes(id))) return true;
-  return /pump\.fun|pumpswap/i.test(text);
+  return labelMentionsPump(value);
 }

@@ -414,7 +414,7 @@ function bookRealized(
   if (!Number.isFinite(pnl) || pnl === 0) return;
   if (pos.isDryRun) opts.store.addPaperRealizedPnl(pnl);
   else opts.store.addRealizedPnl(pnl);
-  if (pnl < 0) opts.onRealizedLoss?.(pos, pnl);
+  opts.onRealizedLoss?.(pos, pnl);
 }
 
 async function applyConfirmedSell(

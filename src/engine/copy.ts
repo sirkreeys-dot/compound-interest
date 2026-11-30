@@ -39,8 +39,6 @@ interface EntryHold {
   spend: number;
   slot: boolean;
   cooldownTs: number;
-  /** Part of `spend` already written as a pending buy, so the budget counts it once. */
-  pendingUsd: number;
 }
 
 /**
@@ -57,8 +55,6 @@ export class CopyEngine {
   /** Token keys whose lock this call stack already holds (the mutex is not reentrant). */
   private readonly heldTokens = new Set<string>();
   private reservedSpend = 0;
-  /** Pending-buy USD that is already included in reservedSpend. */
-  private reservedPendingUsd = 0;
   private reservedSlots = 0;
   /** Mints with a buy currently inside handleAlert, including ones waiting on the lock. */
   private readonly mintBuys = new Set<string>();
@@ -323,7 +319,7 @@ export class CopyEngine {
     }
 
     const daily = this.store.getDaily();
-    const inflight = dry ? 0 : Math.max(0, this.store.unresolvedBuyUsd() - this.reservedPendingUsd);
+    const inflight = dry ? 0 : this.store.unresolvedBuyUsd();
     const spent = (dry ? daily.paperSpentUsd : daily.spentUsd) + inflight;
     if (spent + this.reservedSpend + sizeUsd > this.cfg.risk.dailyBudgetUsd) {
       return {
@@ -350,17 +346,13 @@ export class CopyEngine {
     this.cooldownHold.set(traderKey, now);
     return {
       ok: true,
-      hold: { traderKey, spend: sizeUsd, slot, cooldownTs: now, pendingUsd: 0 },
+      hold: { traderKey, spend: sizeUsd, slot, cooldownTs: now },
     };
   }
 
   private endEntry(hold: EntryHold, success: boolean, sizeUsd: number): void {
     if (hold.slot) this.reservedSlots = Math.max(0, this.reservedSlots - 1);
     if (hold.spend) this.reservedSpend = Math.max(0, this.reservedSpend - hold.spend);
-    if (hold.pendingUsd) {
-      this.reservedPendingUsd = Math.max(0, this.reservedPendingUsd - hold.pendingUsd);
-      hold.pendingUsd = 0;
-    }
     if (this.cooldownHold.get(hold.traderKey) === hold.cooldownTs) {
       this.cooldownHold.delete(hold.traderKey);
     }
@@ -392,13 +384,13 @@ export class CopyEngine {
 
     let opened = false;
     try {
-      opened = await this.executeBuy(alert, sizeUsd, gate.hold);
+      opened = await this.executeBuy(alert, sizeUsd);
     } finally {
       await this.budget.runExclusive(async () => this.endEntry(gate.hold, opened, sizeUsd));
     }
   }
 
-  private async executeBuy(alert: NormalizedAlert, sizeUsd: number, hold?: EntryHold): Promise<boolean> {
+  private async executeBuy(alert: NormalizedAlert, sizeUsd: number): Promise<boolean> {
     const dryRun = this.env.dryRun;
     log.info(
       `${dryRun ? "[DRY_RUN] " : ""}BUY $${sizeUsd} of ${alert.tokenSymbol} (${alert.tokenAddress}) on ${alert.chain} copying ${alert.traderHandle}`,
@@ -420,10 +412,6 @@ export class CopyEngine {
         buyToken: alert.tokenAddress,
         notes: "pre_broadcast",
       });
-      if (hold) {
-        hold.pendingUsd = sizeUsd;
-        this.reservedPendingUsd += sizeUsd;
-      }
     }
 
     const result = await this.exec.buy(alert.chain, {

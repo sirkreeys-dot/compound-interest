@@ -462,7 +462,31 @@ async function applyConfirmedSell(
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);
-    if (prev > 0n && next < prev) {
+    const reservedRawText = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
+    const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
+    if (prev > 0n && reservedRawText && Number.isFinite(reservedUsd) && reservedUsd > 0) {
+      const originalRaw = prev + BigInt(reservedRawText);
+      if (next <= originalRaw) {
+        const originalUsd = pos.remainingUsd + reservedUsd;
+        const sold = originalRaw - next;
+        const costSold = (originalUsd * Number(sold)) / Number(originalRaw);
+        const pnl = exitUsd != null ? exitUsd - costSold : -costSold;
+        opts.store.applyPartialClose(pos.id, {
+          soldRaw: sold.toString(),
+          remainingRaw: walletAmt,
+          remainingUsd: Math.max(0, originalUsd - costSold),
+          realizedPnlUsd: pnl,
+          fullyClosed: next === 0n,
+          isDryRun: pos.isDryRun,
+          exitReason: "reconcile_wallet",
+          exitUsd: exitUsd ?? 0,
+          txExit: row.txSignature ?? undefined,
+        });
+        bookRealized(opts, pos, pnl);
+      } else {
+        opts.store.syncPositionToWallet(pos.id, walletAmt, pos.remainingUsd);
+      }
+    } else if (prev > 0n && next < prev) {
       const costSold = (pos.remainingUsd * Number(prev - next)) / Number(prev);
       const pnl = exitUsd != null ? exitUsd - costSold : -costSold;
       opts.store.applyPartialClose(pos.id, {
@@ -477,26 +501,6 @@ async function applyConfirmedSell(
         txExit: row.txSignature ?? undefined,
       });
       bookRealized(opts, pos, pnl);
-    } else if (prev > 0n && next === prev) {
-      const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
-      const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
-      if (reservedRaw && Number.isFinite(reservedUsd) && reservedUsd > 0) {
-        const pnl = exitUsd != null ? exitUsd - reservedUsd : -reservedUsd;
-        opts.store.applyPartialClose(pos.id, {
-          soldRaw: reservedRaw,
-          remainingRaw: walletAmt,
-          remainingUsd: pos.remainingUsd,
-          realizedPnlUsd: pnl,
-          fullyClosed: false,
-          isDryRun: pos.isDryRun,
-          exitReason: "reconcile_wallet",
-          exitUsd: exitUsd ?? 0,
-          txExit: row.txSignature ?? undefined,
-        });
-        bookRealized(opts, pos, pnl);
-      } else {
-        opts.store.syncPositionToWallet(pos.id, walletAmt, pos.remainingUsd);
-      }
     } else {
       const remaining = prev > 0n ? (pos.remainingUsd * Number(next)) / Number(prev) : pos.remainingUsd;
       opts.store.syncPositionToWallet(pos.id, walletAmt, remaining);

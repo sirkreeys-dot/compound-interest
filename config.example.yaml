@@ -56,6 +56,7 @@ filters:
   # largest holder but rarely above 90% after a token is trading; tighter caps
   # false-positive on the pool. 0 disables.
   maxTopHolderBps: 9000
+  maxTop10HolderBps: 9500 # top 10 wallets, after the pump bonding-curve account is removed. 0 disables.
   roundTripMaxLossBps: 2500 # pre-buy sell quote of the tokens just quoted. Reject above 25% loss. 0 = off
   # DexScreener liquidity floor. $10k drops pools where a $2 swap is mostly impact.
   # Lookup failure blocks. 0 disables.

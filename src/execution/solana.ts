@@ -38,6 +38,8 @@ import { roundTripWithFeeRejection } from "../security/roundTrip.js";
 import {
   evaluateLiquidity,
   evaluateTopHolder,
+  holderAmountsExcludingPools,
+  knownPoolHolderAddresses,
   fetchLargestHolderAmount,
   inspectSolanaMint,
   mintInspectionUnavailable,
@@ -665,11 +667,14 @@ export class SolanaExecutor implements Executor {
       }
       let supply: bigint | null = null;
       if (finding.supply && /^\d+$/.test(finding.supply)) supply = BigInt(finding.supply);
+      const picked = holderAmountsExcludingPools(largest.holders, knownPoolHolderAddresses(mint));
       const judged = evaluateTopHolder({
         maxTopHolderBps: maxBps,
-        topAmount: largest.amount,
+        topAmount: largest.failed ? null : (picked?.top ?? largest.amount),
+        top10Amount: largest.failed ? null : (picked?.top10 ?? null),
+        maxTop10HolderBps: this.cfg.filters.maxTop10HolderBps ?? 0,
         supply,
-        fetchFailed: largest.failed,
+        fetchFailed: largest.failed || picked == null,
       });
       if (judged.blocked) {
         const hint = isPublicSolanaRpc(this.rpcUrl)

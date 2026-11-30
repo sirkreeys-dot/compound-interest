@@ -5,6 +5,8 @@
 import { PublicKey } from "@solana/web3.js";
 import { fetchRetry, rpcConnection } from "../utils/http.js";
 import { log } from "../utils/logger.js";
+import { PUMP_FUN_PROGRAMS } from "./pump.js";
+import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, deriveAta } from "./simulateSwap.js";
 
 export type TokenSafetyMode = "block" | "warn" | "off";
 
@@ -181,6 +183,15 @@ export async function inspectSolanaMint(
               state?.olderTransferFee?.transferFeeBasisPoints ?? 0,
             );
             parsedFeeBps = Math.max(parsedFeeBps, bps);
+            const feeAuthority = (state as { transferFeeConfigAuthority?: string | null } | undefined)
+              ?.transferFeeConfigAuthority;
+            if (typeof feeAuthority === "string" && feeAuthority.length > 0) {
+              finding.warnings.push("Token-2022 transfer fee authority is active");
+              if (mode === "block") {
+                finding.blocked = true;
+                finding.blockReason = finding.blockReason ?? "transfer_fee_authority";
+              }
+            }
             const maxFee = opts.maxTransferFeeBps ?? 100;
             if (bps > maxFee) {
               finding.warnings.push(`transfer fee ${bps}bps > max ${maxFee}`);
@@ -217,9 +228,33 @@ export async function inspectSolanaMint(
               }
             }
           }
+          if (name === "pausable" || name === "pausableconfig" || name === "pausable_config") {
+            finding.warnings.push("Token-2022 pausable");
+            if (mode === "block") {
+              finding.blocked = true;
+              finding.blockReason = finding.blockReason ?? "pausable";
+            }
+          }
+          if (name === "mintcloseauthority" || name === "mint_close_authority") {
+            const close = (e.state as { closeAuthority?: string | null } | undefined)?.closeAuthority;
+            if (typeof close === "string" && close.length > 0) {
+              finding.warnings.push("Token-2022 mint close authority is active");
+              if (mode === "block") {
+                finding.blocked = true;
+                finding.blockReason = finding.blockReason ?? "mint_close_authority";
+              }
+            }
+          }
         }
         finding.transferFeeBps = parsedFeeBps;
       }
+    } else {
+      finding.warnings.push("mint account was not jsonParsed (fail closed)");
+      if (mode === "block") {
+        finding.blocked = true;
+        finding.blockReason = "inspect_failed";
+      }
+      return finding;
     }
 
     if (finding.freezeAuthority && blockFreeze) {
@@ -282,6 +317,9 @@ export function evaluateTopHolder(opts: {
   topAmount: bigint | null;
   supply: bigint | null;
   fetchFailed: boolean;
+  /** Sum of the largest wallets after pool accounts are removed. */
+  top10Amount?: bigint | null;
+  maxTop10HolderBps?: number;
 }): { blocked: boolean; detail: string } {
   if (!(opts.maxTopHolderBps > 0)) return { blocked: false, detail: "top holder check off" };
   if (opts.fetchFailed || opts.topAmount == null || opts.supply == null) {
@@ -295,7 +333,56 @@ export function evaluateTopHolder(opts: {
       detail: `top holder ${bps}bps > maxTopHolderBps ${opts.maxTopHolderBps}`,
     };
   }
+  if ((opts.maxTop10HolderBps ?? 0) > 0 && opts.top10Amount != null) {
+    const bps10 = holderConcentrationBps(opts.top10Amount, opts.supply);
+    if (bps10 == null) return { blocked: true, detail: "top 10 holder supply unusable (fail closed)" };
+    if (bps10 >= opts.maxTop10HolderBps!) {
+      return {
+        blocked: true,
+        detail: `top 10 holders ${bps10}bps > maxTop10HolderBps ${opts.maxTop10HolderBps}`,
+      };
+    }
+  }
   return { blocked: false, detail: `top holder ${bps}bps` };
+}
+
+/** Bonding-curve PDA and its token accounts. These are the pool, not a wallet. */
+export function knownPoolHolderAddresses(mint: string): Set<string> {
+  const out = new Set<string>();
+  try {
+    const mintPk = new PublicKey(mint);
+    const pump = new PublicKey(PUMP_FUN_PROGRAMS[0]);
+    const [curve] = PublicKey.findProgramAddressSync(
+      [Buffer.from("bonding-curve"), mintPk.toBuffer()],
+      pump,
+    );
+    out.add(curve.toBase58());
+    out.add(deriveAta(curve, mintPk, TOKEN_PROGRAM_ID).toBase58());
+    out.add(deriveAta(curve, mintPk, TOKEN_2022_PROGRAM_ID).toBase58());
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+/** Largest wallet balances after known pool accounts are removed. */
+export function holderAmountsExcludingPools(
+  holders: Array<{ address?: string; amount?: string }>,
+  exclude: ReadonlySet<string>,
+): { top: bigint; top10: bigint } | null {
+  const rows: bigint[] = [];
+  let sawAmount = false;
+  for (const holder of holders) {
+    if (holder.amount == null || !/^\d+$/.test(holder.amount)) continue;
+    sawAmount = true;
+    if (holder.address && exclude.has(holder.address)) continue;
+    rows.push(BigInt(holder.amount));
+  }
+  if (!sawAmount) return null;
+  rows.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0));
+  let top10 = 0n;
+  for (const amount of rows.slice(0, 10)) top10 += amount;
+  return { top: rows[0] ?? 0n, top10 };
 }
 
 /**
@@ -328,7 +415,11 @@ export async function fetchLargestHolderAmount(
   rpcUrl: string,
   mint: string,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ amount: bigint | null; failed: boolean }> {
+): Promise<{
+  amount: bigint | null;
+  failed: boolean;
+  holders: Array<{ address?: string; amount?: string }>;
+}> {
   try {
     const res = await fetchRetry(
       rpcUrl,
@@ -344,17 +435,18 @@ export async function fetchLargestHolderAmount(
       },
       { timeoutMs: 12_000, retries: 0, fetchImpl },
     );
-    if (!res.ok) return { amount: null, failed: true };
+    if (!res.ok) return { amount: null, failed: true, holders: [] };
     const body = (await res.json()) as {
       error?: { message?: string };
-      result?: { value?: Array<{ amount?: string }> };
+      result?: { value?: Array<{ address?: string; amount?: string }> };
     };
-    if (body.error) return { amount: null, failed: true };
-    const raw = body.result?.value?.[0]?.amount;
-    if (raw == null || !/^\d+$/.test(raw)) return { amount: null, failed: true };
-    return { amount: BigInt(raw), failed: false };
+    if (body.error) return { amount: null, failed: true, holders: [] };
+    const holders = body.result?.value ?? [];
+    const raw = holders[0]?.amount;
+    if (raw == null || !/^\d+$/.test(raw)) return { amount: null, failed: true, holders };
+    return { amount: BigInt(raw), failed: false, holders };
   } catch {
-    return { amount: null, failed: true };
+    return { amount: null, failed: true, holders: [] };
   }
 }
 

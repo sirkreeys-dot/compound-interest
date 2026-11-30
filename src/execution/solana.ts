@@ -38,6 +38,7 @@ import { roundTripWithFeeRejection } from "../security/roundTrip.js";
 import {
   evaluateLiquidity,
   evaluateTopHolder,
+  annotateHolderOwners,
   holderAmountsExcludingPools,
   knownPoolHolderAddresses,
   fetchLargestHolderAmount,
@@ -660,14 +661,17 @@ export class SolanaExecutor implements Executor {
 
     const maxBps = this.cfg.filters.maxTopHolderBps ?? 0;
     if (maxBps > 0) {
+      let holderRpc = this.rpcUrl;
       let largest = await fetchLargestHolderAmount(this.rpcUrl, mint);
       if (largest.failed && this.secondaryRpc) {
         log.warn("primary top-holder lookup failed; trying the secondary RPC");
+        holderRpc = this.secondaryRpc;
         largest = await fetchLargestHolderAmount(this.secondaryRpc, mint);
       }
       let supply: bigint | null = null;
       if (finding.supply && /^\d+$/.test(finding.supply)) supply = BigInt(finding.supply);
-      const picked = holderAmountsExcludingPools(largest.holders, knownPoolHolderAddresses(mint));
+      const holders = largest.failed ? largest.holders : await annotateHolderOwners(holderRpc, largest.holders);
+      const picked = holderAmountsExcludingPools(holders, knownPoolHolderAddresses(mint));
       const judged = evaluateTopHolder({
         maxTopHolderBps: maxBps,
         topAmount: largest.failed ? null : (picked?.top ?? largest.amount),

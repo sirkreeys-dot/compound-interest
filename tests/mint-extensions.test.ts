@@ -4,6 +4,7 @@ import {
   evaluateTopHolder,
   holderAmountsExcludingPools,
   inspectSolanaMint,
+  isKnownPoolOwner,
   knownPoolHolderAddresses,
 } from "../src/security/tokenSafety.js";
 
@@ -92,5 +93,31 @@ describe("mint extensions and holder concentration", () => {
     });
     assert.equal(crowd.blocked, true);
     assert.match(crowd.detail, /maxTop10HolderBps 9500/);
+    const exact = evaluateTopHolder({
+      maxTopHolderBps: 9000,
+      maxTop10HolderBps: 9500,
+      topAmount: 1000n,
+      top10Amount: 9500n,
+      supply: 10_000n,
+      fetchFailed: false,
+    });
+    assert.equal(exact.blocked, false);
+  });
+
+  it("drops Raydium, Orca, Meteora, and PumpSwap vaults from the holder list", () => {
+    const raydium = "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1";
+    const whirlpool = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+    assert.equal(isKnownPoolOwner(raydium), true);
+    assert.equal(isKnownPoolOwner("pool-pda", whirlpool), true);
+    const picked = holderAmountsExcludingPools(
+      [
+        { address: "ray-vault", amount: "8000", owner: raydium },
+        { address: "orca-vault", amount: "5000", owner: "orca-pool", ownerProgram: whirlpool },
+        { address: "wallet", amount: "200" },
+      ],
+      new Set(),
+    );
+    assert.equal(picked?.top, 200n);
+    assert.equal(picked?.top10, 200n);
   });
 });

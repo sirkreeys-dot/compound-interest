@@ -336,7 +336,7 @@ export function evaluateTopHolder(opts: {
   if ((opts.maxTop10HolderBps ?? 0) > 0 && opts.top10Amount != null) {
     const bps10 = holderConcentrationBps(opts.top10Amount, opts.supply);
     if (bps10 == null) return { blocked: true, detail: "top 10 holder supply unusable (fail closed)" };
-    if (bps10 >= opts.maxTop10HolderBps!) {
+    if (bps10 > opts.maxTop10HolderBps!) {
       return {
         blocked: true,
         detail: `top 10 holders ${bps10}bps > maxTop10HolderBps ${opts.maxTop10HolderBps}`,
@@ -344,6 +344,27 @@ export function evaluateTopHolder(opts: {
     }
   }
   return { blocked: false, detail: `top holder ${bps}bps` };
+}
+
+/** AMM programs and the Raydium vault authority. A token account they own is a pool, not a wallet. */
+export const KNOWN_AMM_OWNERS = [
+  "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8",
+  "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+  "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK",
+  "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc",
+  "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+  "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB",
+  "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG",
+  "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1",
+] as const;
+
+const AMM_OWNERS = new Set<string>(KNOWN_AMM_OWNERS);
+
+export function isKnownPoolOwner(owner?: string | null, ownerProgram?: string | null): boolean {
+  if (owner != null && AMM_OWNERS.has(owner)) return true;
+  if (ownerProgram != null && AMM_OWNERS.has(ownerProgram)) return true;
+  return false;
 }
 
 /** Bonding-curve PDA and its token accounts. These are the pool, not a wallet. */
@@ -367,7 +388,7 @@ export function knownPoolHolderAddresses(mint: string): Set<string> {
 
 /** Largest wallet balances after known pool accounts are removed. */
 export function holderAmountsExcludingPools(
-  holders: Array<{ address?: string; amount?: string }>,
+  holders: Array<{ address?: string; amount?: string; owner?: string; ownerProgram?: string }>,
   exclude: ReadonlySet<string>,
 ): { top: bigint; top10: bigint } | null {
   const rows: bigint[] = [];
@@ -376,6 +397,7 @@ export function holderAmountsExcludingPools(
     if (holder.amount == null || !/^\d+$/.test(holder.amount)) continue;
     sawAmount = true;
     if (holder.address && exclude.has(holder.address)) continue;
+    if (isKnownPoolOwner(holder.owner, holder.ownerProgram)) continue;
     rows.push(BigInt(holder.amount));
   }
   if (!sawAmount) return null;
@@ -383,6 +405,86 @@ export function holderAmountsExcludingPools(
   let top10 = 0n;
   for (const amount of rows.slice(0, 10)) top10 += amount;
   return { top: rows[0] ?? 0n, top10 };
+}
+
+/** Read each token account's authority, then that authority's program. Read-only. */
+export async function annotateHolderOwners<T extends { address?: string }>(
+  rpcUrl: string,
+  holders: T[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<Array<T & { owner?: string; ownerProgram?: string }>> {
+  const addresses = holders.map((h) => h.address).filter((a): a is string => Boolean(a));
+  if (!addresses.length) return holders;
+  try {
+    const tokenAccounts = await fetchMultipleAccounts(rpcUrl, addresses, fetchImpl);
+    if (!tokenAccounts) return holders;
+    const owners = tokenAccounts.map((acc) => tokenAccountOwner(acc?.data ?? null));
+    const programs = await fetchMultipleAccounts(
+      rpcUrl,
+      owners.filter((o): o is string => Boolean(o)),
+      fetchImpl,
+    );
+    const programByOwner = new Map<string, string>();
+    if (programs) {
+      const wanted = owners.filter((o): o is string => Boolean(o));
+      wanted.forEach((owner, i) => {
+        const program = programs[i]?.program;
+        if (program) programByOwner.set(owner, program);
+      });
+    }
+    return holders.map((holder) => {
+      const idx = holder.address ? addresses.indexOf(holder.address) : -1;
+      const owner = idx >= 0 ? owners[idx] ?? undefined : undefined;
+      return { ...holder, owner, ownerProgram: owner ? programByOwner.get(owner) : undefined };
+    });
+  } catch {
+    return holders;
+  }
+}
+
+function tokenAccountOwner(data: Buffer | null): string | null {
+  if (!data || data.length < 64) return null;
+  try {
+    return new PublicKey(data.subarray(32, 64)).toBase58();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchMultipleAccounts(
+  rpcUrl: string,
+  addresses: string[],
+  fetchImpl: typeof fetch,
+): Promise<Array<{ program: string; data: Buffer | null } | null> | null> {
+  if (!addresses.length) return [];
+  const res = await fetchRetry(
+    rpcUrl,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getMultipleAccounts",
+        params: [addresses, { encoding: "base64" }],
+      }),
+    },
+    { timeoutMs: 12_000, retries: 0, fetchImpl },
+  );
+  if (!res.ok) return null;
+  const body = (await res.json()) as {
+    error?: unknown;
+    result?: { value?: Array<{ owner?: string; data?: [string, string] | string } | null> };
+  };
+  if (body.error || !body.result?.value) return null;
+  return body.result.value.map((row) => {
+    if (!row) return null;
+    const raw = Array.isArray(row.data) ? row.data[0] : row.data;
+    return {
+      program: row.owner ?? "",
+      data: raw ? Buffer.from(raw, "base64") : null,
+    };
+  });
 }
 
 /**

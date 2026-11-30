@@ -271,6 +271,20 @@ export function evaluateAlert(alert: NormalizedAlert, ctx: FilterContext): Filte
   return { ok: false, reason: "other", detail: `alertType=${alert.alertType}` };
 }
 
+/**
+ * A REST buy older than the poll interval is backlog, not a live copy.
+ * Sells stay, and a missing timestamp is not treated as old.
+ * `evaluateAlert` itself still accepts old buys; the REST poll is what drops them.
+ */
+export function restBuyIsStale(alert: NormalizedAlert, nowMs: number, maxAgeSec: number): boolean {
+  if (alert.alertType !== "buy") return false;
+  if (alert.ts == null || !Number.isFinite(alert.ts) || !(maxAgeSec > 0)) return false;
+  const tsMs = alert.ts < 1e12 ? alert.ts * 1000 : alert.ts;
+  const ageMs = nowMs - tsMs;
+  if (!(ageMs >= 0)) return false;
+  return ageMs >= maxAgeSec * 1000;
+}
+
 export function computeSizeUsd(alert: NormalizedAlert, cfg: AppConfig): number | null {
   if (cfg.sizing.mode === "fixed_usd") {
     return Math.min(cfg.sizing.fixedUsd, cfg.sizing.maxUsdPerTrade);

@@ -6,6 +6,7 @@ import {
 } from "./config.js";
 import { CopyEngine } from "./engine/copy.js";
 import { recordRealizedLoss } from "./engine/bookedLoss.js";
+import { restBuyIsStale } from "./engine/filters.js";
 import { shouldPollRest } from "./engine/polling.js";
 import { startPositionReconcileLoop } from "./engine/reconcilePositions.js";
 import { startTpSlLoop } from "./engine/risk.js";
@@ -265,8 +266,14 @@ async function main(): Promise<void> {
                 continue;
               }
             }
-            batch.push(a);
             if (a.ts != null && (maxTs == null || a.ts > maxTs)) maxTs = a.ts;
+            if (restBuyIsStale(a, Date.now(), cfg.poll.alertsRestIntervalSec)) {
+              log.info(
+                `SKIP buy ${a.tokenSymbol ?? a.tokenAddress ?? "?"}: stale_alert older than ${cfg.poll.alertsRestIntervalSec}s`,
+              );
+              continue;
+            }
+            batch.push(a);
           }
           void active;
           if (batch.length) await engine.handleAlerts(batch);

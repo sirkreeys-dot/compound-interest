@@ -843,15 +843,13 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
 
     if (dryRun) this.store.addPaperRealizedPnl(pnl);
     else this.store.addRealizedPnl(pnl);
-    if (fullyClosed) {
-      this.watchlist.dropNegativeNow(dryRun);
-      if (locked.traderUserId) {
-        this.watchlist.noteConsecutiveClose({
-          userId: locked.traderUserId,
-          handle: locked.traderHandle,
-          pnlUsd: pnl,
-        });
-      }
+    this.watchlist.dropNegativeNow(dryRun);
+    if (locked.traderUserId) {
+      this.watchlist.noteConsecutiveClose({
+        userId: locked.traderUserId,
+        handle: locked.traderHandle,
+        pnlUsd: pnl,
+      });
     }
 
     if (

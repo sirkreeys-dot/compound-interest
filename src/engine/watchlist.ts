@@ -202,24 +202,24 @@ export class Watchlist {
     }
   }
 
+  /** Same cutoff refresh() uses. A win does not reset the close count. */
+  private pastCutoff(t: { userId: string; handle?: string | null }, paper: boolean): boolean {
+    if (!this.cfg.leaderboard.autoDropNegativePnl || !this.store) return false;
+    const stats = this.store.traderRealizedStats(t.userId, t.handle ?? null, {
+      book: paper ? "paper" : "live",
+    });
+    return stats.closes >= this.cfg.leaderboard.autoDropMinCloses && stats.realizedPnlUsd < 0;
+  }
+
   /** Recompute the cutoff immediately. Paper closes never mix into the live book. */
   dropNegativeNow(paper: boolean): string[] {
-    if (!this.cfg.leaderboard.autoDropNegativePnl || !this.store) return [];
-    const minCloses = this.cfg.leaderboard.autoDropMinCloses;
     const dropped: string[] = [];
     this.active = this.active.filter((t) => {
-      const stats = this.store!.traderRealizedStats(t.userId, t.handle ?? null, {
-        book: paper ? "paper" : "live",
-      });
-      if (stats.closes >= minCloses && stats.realizedPnlUsd < 0) {
-        this.alumni.set(t.userId, { ...t, activeForEntries: false });
-        dropped.push(t.userId);
-        log.warn(
-          `Auto-drop ${t.handle ?? t.userId} after close: ${stats.closes} ${paper ? "paper" : "live"} closes, realized $${stats.realizedPnlUsd.toFixed(2)}`,
-        );
-        return false;
-      }
-      return true;
+      if (!this.pastCutoff(t, paper)) return true;
+      this.alumni.set(t.userId, { ...t, activeForEntries: false });
+      dropped.push(t.userId);
+      log.warn(`Auto-drop ${t.handle ?? t.userId} after close (${paper ? "paper" : "live"} book)`);
+      return false;
     });
     if (dropped.length) this.persistAlumni();
     return dropped;
@@ -233,10 +233,16 @@ export class Watchlist {
     return Number.isFinite(t) && t > now.getTime();
   }
 
+  private eligibleForEntries(t: WatchedTrader, now: Date): boolean {
+    if (t.enabled === false) return false;
+    if (this.onCooldown(t.userId, now)) return false;
+    return !this.pastCutoff(t, this.paperBook);
+  }
+
   private pickNext(excludeUserId: string, now: Date): WatchedTrader | null {
     for (const t of this.ranked) {
-      if (t.userId === excludeUserId || t.enabled === false) continue;
-      if (this.onCooldown(t.userId, now)) continue;
+      if (t.userId === excludeUserId) continue;
+      if (!this.eligibleForEntries(t, now)) continue;
       return t;
     }
     return null;
@@ -323,23 +329,14 @@ export class Watchlist {
     }
 
     this.ranked = next.map((t) => ({ ...t }));
-    next = next.filter((t) => !this.onCooldown(t.userId));
-
-    if (this.cfg.leaderboard.autoDropNegativePnl && this.store) {
-      const minCloses = this.cfg.leaderboard.autoDropMinCloses;
-      next = next.filter((t) => {
-        const stats = this.store!.traderRealizedStats(t.userId, t.handle ?? null, {
-          book: this.paperBook ? "paper" : "live",
-        });
-        if (stats.closes >= minCloses && stats.realizedPnlUsd < 0) {
-          log.warn(
-            `Auto-drop ${t.handle ?? t.userId}: ${stats.closes} copied closes, realized $${stats.realizedPnlUsd.toFixed(2)}`,
-          );
-          return false;
-        }
-        return true;
-      });
-    }
+    const now = new Date();
+    next = next.filter((t) => {
+      if (this.pastCutoff(t, this.paperBook)) {
+        log.warn(`Auto-drop ${t.handle ?? t.userId}: copied closes are net-negative`);
+        return false;
+      }
+      return this.eligibleForEntries(t, now);
+    });
 
     const prevIds = new Set(prev.map((t) => t.userId));
     const nextIds = new Set(next.map((t) => t.userId));

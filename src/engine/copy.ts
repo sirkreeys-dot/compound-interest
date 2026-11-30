@@ -305,7 +305,8 @@ export class CopyEngine {
     }
 
     const daily = this.store.getDaily();
-    const spent = dry ? daily.paperSpentUsd : daily.spentUsd;
+    const inflight = dry ? 0 : this.store.unresolvedBuyUsd();
+    const spent = (dry ? daily.paperSpentUsd : daily.spentUsd) + inflight;
     if (spent + this.reservedSpend + sizeUsd > this.cfg.risk.dailyBudgetUsd) {
       return {
         ok: false,
@@ -737,6 +738,23 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
           log.warn(
             `Sell ${locked.tokenSymbol ?? locked.tokenAddress} signature still in flight — not signing the next slippage rung`,
           );
+          if (fraction < 0.999 && locked.quantityRaw && /^\d+$/.test(locked.quantityRaw) && /^\d+$/.test(sellRaw)) {
+            const qty = BigInt(locked.quantityRaw);
+            const inflightRaw = BigInt(sellRaw);
+            if (inflightRaw > 0n && inflightRaw < qty) {
+              const remainingRaw = (qty - inflightRaw).toString();
+              const remainingUsd = (locked.remainingUsd * Number(qty - inflightRaw)) / Number(qty);
+              const reservedUsd = locked.remainingUsd - remainingUsd;
+              if (this.store.reopenPartialRemainder(locked.id, remainingRaw, remainingUsd) && result?.pendingId) {
+                const notes = this.store.getPendingSwap(result.pendingId)?.notes ?? "";
+                if (!notes.includes("reserved_raw=")) {
+                  this.store.updatePendingSwap(result.pendingId, {
+                    notes: `${notes} reserved_raw=${sellRaw} reserved_usd=${reservedUsd}`.trim(),
+                  });
+                }
+              }
+            }
+          }
           return;
         }
         if (step === "retry-same-rung") {
@@ -791,6 +809,7 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
       exitReason: `${reason}:${fractionMethod}`,
       exitUsd,
     });
+    if (result.pendingId) this.store.markPendingReconciled(result.pendingId, locked.id);
     this.store.addFillEconomics(locked.id, {
       usdOutDelta: exitUsd,
       solOutLamports: result.solOutLamports ?? null,

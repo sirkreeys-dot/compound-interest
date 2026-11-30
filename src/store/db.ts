@@ -587,7 +587,84 @@ export class Store {
            )`,
       )
       .run() as { changes?: number };
-    return result.changes ?? 0;
+    const reopened = this.reopenPartialInFlight();
+    return (result.changes ?? 0) + reopened;
+  }
+
+  /**
+   * A partial sell that is still in flight must not leave the whole bag 'closing'.
+   * The in-flight raw stays reserved on the pending row. The remainder goes back to open.
+   */
+  private reopenPartialInFlight(): number {
+    const rows = this.db
+      .prepare(
+        `SELECT positions.id AS id, positions.quantity_raw AS qty, positions.remaining_usd AS usd,
+                p.id AS pending_id, p.in_amount_raw AS raw, p.notes AS notes
+         FROM positions
+         JOIN pending_swaps p ON p.position_id = positions.id
+         WHERE positions.status = 'closing'
+           AND p.side = 'sell'
+           AND p.status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')
+           AND p.in_amount_raw GLOB '[0-9]*'
+           AND positions.quantity_raw GLOB '[0-9]*'
+           AND CAST(p.in_amount_raw AS INTEGER) > 0
+           AND CAST(p.in_amount_raw AS INTEGER) < CAST(positions.quantity_raw AS INTEGER)`,
+      )
+      .all() as Array<{ id: string; qty: string; usd: number; pending_id: string; raw: string; notes: string | null }>;
+    const seen = new Set<string>();
+    let n = 0;
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const qty = BigInt(row.qty);
+      const inflight = BigInt(row.raw);
+      const remainingRaw = (qty - inflight).toString();
+      const remainingUsd = (Number(row.usd) * Number(qty - inflight)) / Number(qty);
+      if (!this.reopenPartialRemainder(row.id, remainingRaw, remainingUsd)) continue;
+      if (!(row.notes ?? "").includes("reserved_raw=")) {
+        const reservedUsd = (Number(row.usd) * Number(inflight)) / Number(qty);
+        this.updatePendingSwap(row.pending_id, {
+          notes: `${row.notes ?? ""} reserved_raw=${row.raw} reserved_usd=${reservedUsd}`.trim(),
+        });
+      }
+      n++;
+    }
+    return n;
+  }
+
+  /** Release a closing lock and keep only the bag that is not in an in-flight partial sell. */
+  reopenPartialRemainder(id: string, remainingRaw: string, remainingUsd: number): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE positions SET status = CASE WHEN is_dry_run = 1 THEN 'dry_open' ELSE 'open' END,
+           quantity_raw = ?, remaining_usd = ?
+         WHERE id = ? AND status = 'closing'`,
+      )
+      .run(remainingRaw, remainingUsd, id) as { changes?: number };
+    return (result.changes ?? 0) > 0;
+  }
+
+  /** Put reserved raw back when the in-flight partial sell did not land. */
+  restoreReservedRaw(id: string, raw: string, usd: number): void {
+    const pos = this.getPosition(id);
+    if (!pos || pos.status === "closed" || pos.status === "dry_closed" || pos.status === "written_off") return;
+    const cur = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
+    const add = /^\d+$/.test(raw) ? BigInt(raw) : 0n;
+    this.db
+      .prepare(`UPDATE positions SET quantity_raw = ?, remaining_usd = remaining_usd + ? WHERE id = ?`)
+      .run((cur + add).toString(), usd, id);
+  }
+
+  /** Buys signed but not yet reconciled. Counted against the daily budget so a crash cannot overspend. */
+  unresolvedBuyUsd(): number {
+    const row = this.db
+      .prepare(
+        `SELECT coalesce(sum(size_usd), 0) AS usd FROM pending_swaps
+         WHERE side = 'buy'
+           AND status IN ('pending_broadcast','broadcast','confirmed','unresolved','unknown')`,
+      )
+      .get() as { usd: number };
+    return Number(row.usd) || 0;
   }
 
   /** Trust the wallet balance over a quoted fill. Scaled remaining USD keeps the next sell sized. */

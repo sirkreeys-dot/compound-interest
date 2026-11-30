@@ -243,6 +243,14 @@ async function reconcileOne(
 }
 
 function releaseForRetry(store: Store, row: PendingSwap): void {
+  const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
+  const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "0");
+  if (row.positionId && reservedRaw) {
+    store.restoreReservedRaw(row.positionId, reservedRaw, Number.isFinite(reservedUsd) ? reservedUsd : 0);
+    store.updatePendingSwap(row.id, {
+      notes: (row.notes ?? "").replace(/reserved_raw=\d+/g, "").replace(/reserved_usd=[0-9.]+/g, "").trim(),
+    });
+  }
   if (row.side !== "sell" || !row.positionId) return;
   const stillInFlight = store.listUnresolvedPending().some(
     (p) => p.id !== row.id && p.positionId === row.positionId && p.txSignature,
@@ -270,13 +278,18 @@ async function applyConfirmed(
   }
   const walletAmt = opts.getWalletTokenAmount ? await opts.getWalletTokenAmount(mint) : null;
   if (walletAmt == null || !/^\d+$/.test(walletAmt)) {
+    const balanceMsg = "confirmed signature but wallet balance was not read — quote amount was not trusted";
+    const already = row.error === balanceMsg || (row.notes ?? "").includes("balance_alerted");
     opts.store.updatePendingSwap(row.id, {
       status: "unknown",
-      error: "confirmed signature but wallet balance was not read — quote amount was not trusted",
+      error: balanceMsg,
+      notes: already ? row.notes : `${row.notes ?? ""} balance_alerted`.trim(),
     });
-    await opts.tg.send(
-      `<b>⚠️ Confirmed ${row.side} needs a wallet balance</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>`,
-    );
+    if (!already) {
+      await opts.tg.send(
+        `<b>⚠️ Confirmed ${row.side} needs a wallet balance</b>\nid=<code>${row.id}</code>\ntx=<code>${row.txSignature}</code>`,
+      );
+    }
     return false;
   }
 

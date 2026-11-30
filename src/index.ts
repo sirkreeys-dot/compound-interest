@@ -18,7 +18,7 @@ import { Store } from "./store/db.js";
 import type { NormalizedAlert } from "./types.js";
 import { KillSwitch } from "./utils/killswitch.js";
 import { log, setLogLevel } from "./utils/logger.js";
-import { assertHotWalletCeiling } from "./ops/wallet.js";
+import { assertHotWalletCeiling, tokenBalanceRaw } from "./ops/wallet.js";
 import { configureJupiterLimiter } from "./execution/jupiterLimit.js";
 
 async function main(): Promise<void> {
@@ -146,6 +146,11 @@ async function main(): Promise<void> {
   }
 
   // Resolve signed-but-unconfirmed swaps before reopening 'closing' rows.
+  const walletOwner = env.dryRun
+    ? (env.dryRunSolanaPubkey ?? "")
+    : (exec.solana?.walletPubkey() ?? "");
+  const getWalletTokenAmount = (mint: string) =>
+    tokenBalanceRaw({ rpcUrl: env.solanaRpcUrl, owner: walletOwner, mint });
   try {
     const { reconcilePendingSwaps } = await import("./store/reconcilePending.js");
     await reconcilePendingSwaps({
@@ -155,6 +160,7 @@ async function main(): Promise<void> {
       tg,
       rpcUrl: env.solanaRpcUrl,
       allowLoopback: env.solanaAllowLoopback,
+      getWalletTokenAmount,
     });
   } catch (e) {
     log.warn("Pending swap reconciliation failed", e);
@@ -280,7 +286,14 @@ async function main(): Promise<void> {
   const pendingTimer = setInterval(() => {
     void import("./store/reconcilePending.js")
       .then(({ reconcilePendingSwaps }) =>
-        reconcilePendingSwaps({ store, env, cfg, tg, rpcUrl: env.solanaRpcUrl }),
+        reconcilePendingSwaps({
+          store,
+          env,
+          cfg,
+          tg,
+          rpcUrl: env.solanaRpcUrl,
+          getWalletTokenAmount,
+        }),
       )
       .catch((e) => {
         log.warn(`pending recheck failed: ${e instanceof Error ? e.message : String(e)}`);

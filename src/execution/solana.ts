@@ -11,7 +11,7 @@ import {
   accountKeysFromLoadedMessage,
   inspectSwapInstructions,
 } from "../security/programAllowlist.js";
-import { assertLiveAllowed } from "../security/dryRunGuard.js";
+import { assertLiveAllowed, liveTradingEnabled } from "../security/dryRunGuard.js";
 import { mentionsPump } from "../security/pump.js";
 import { jupiterFetch, type JupiterPriority } from "./jupiterLimit.js";
 import { EXECUTE_TIMEOUT_MS, QUOTE_TIMEOUT_MS, fetchRetry, fetchTimeout, isLoopbackRpc, rpcConnection, withRpcFailover } from "../utils/http.js";
@@ -129,7 +129,7 @@ export class SolanaExecutor implements Executor {
     this.allowLoopback = env.solanaAllowLoopback === true;
     this.store = store;
     this.dryRunPubkey = env.dryRunSolanaPubkey ?? "";
-    if (env.solanaPrivateKey) {
+    if (liveTradingEnabled() && env.solanaPrivateKey) {
       try {
         this.keypair = Keypair.fromSecretKey(bs58.decode(env.solanaPrivateKey));
       } catch {

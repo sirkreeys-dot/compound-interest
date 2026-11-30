@@ -42,6 +42,8 @@ export async function reconcilePendingSwaps(opts: {
   /** True while the stored blockhash can still land. */
   isBlockhashValid?: (blockhash: string) => Promise<boolean>;
   getBlockHeight?: () => Promise<number>;
+  /** Buys executeBuy is inside right now. Startup passes an empty set. */
+  inProgressIds?: ReadonlySet<string>;
 }): Promise<{ resolved: number; unresolved: number }> {
   const rows = opts.store.listUnresolvedPending();
   if (!rows.length) return { resolved: 0, unresolved: 0 };
@@ -191,20 +193,25 @@ async function reconcileOne(
     onRealizedLoss?: (pos: { traderUserId: string | null; traderHandle: string | null; isDryRun: boolean }, lossUsd: number) => void;
     getConfirmedSolLamports?: (signature: string) => Promise<bigint | null>;
     getSolUsd?: () => Promise<number | null>;
+    /** Buys executeBuy is inside right now. Startup passes an empty set. */
+    inProgressIds?: ReadonlySet<string>;
   },
 ): Promise<"resolved" | "unresolved"> {
   if (row.status === "failed" || row.status === "expired") return "resolved";
 
   if (!row.txSignature) {
     const notesNow = row.notes ?? "";
-    if (notesNow.includes("pre_broadcast")) {
+    if (opts.inProgressIds) {
+      if (opts.inProgressIds.has(row.id)) return "unresolved";
+    } else if (notesNow.includes("pre_broadcast")) {
       const ageMs = Date.now() - Date.parse(row.createdAt);
       if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 60_000) return "unresolved";
     }
     const base = notesNow.trim().length > 0 ? notesNow : "no signature or request id on disk";
     const already = base.includes("presign_alerted");
+    const neverSent = opts.inProgressIds != null && row.side === "buy" && notesNow.includes("pre_broadcast");
     opts.store.updatePendingSwap(row.id, {
-      status: "unresolved",
+      status: neverSent ? "failed" : "unresolved",
       error: "startup: not proven safe — no signature to check",
       notes: already ? base : `${base} presign_alerted`.trim(),
     });

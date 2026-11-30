@@ -64,6 +64,8 @@ export class CopyEngine {
   private reservedSlots = 0;
   /** Mints with a buy currently inside handleAlert, including ones waiting on the lock. */
   private readonly mintBuys = new Set<string>();
+  /** Pending-buy ids inside executeBuy. Empty after a restart, which is what makes a crashed buy abandoned. */
+  private readonly inProgressBuys = new Set<string>();
   private readonly cooldownHold = new Map<string, number>();
   private actualSpend: number | null = null;
 
@@ -82,6 +84,11 @@ export class CopyEngine {
       notify: (text) => this.fire(this.tg.send(text)),
       pause: (reason) => this.kill.pause(reason),
     });
+  }
+
+  /** Ids of buys this process is inside executeBuy for. Not read from the database. */
+  inProgressBuyIds(): ReadonlySet<string> {
+    return this.inProgressBuys;
   }
 
   async handleAlert(alert: NormalizedAlert, opts?: { suppressBuy?: boolean }): Promise<void> {
@@ -396,8 +403,10 @@ export class CopyEngine {
     );
 
     let pendingId: string | undefined;
+    try {
     if (!dryRun && alert.chain === "solana") {
       pendingId = randomUUID();
+      this.inProgressBuys.add(pendingId);
       this.store.insertPendingSwap({
         id: pendingId,
         chain: alert.chain,
@@ -586,6 +595,9 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
       }),
     );
     return true;
+    } finally {
+      if (pendingId) this.inProgressBuys.delete(pendingId);
+    }
   }
 
   /** FOMO position snapshot is off the buy path so a slow read cannot delay the fill. */

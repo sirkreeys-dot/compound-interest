@@ -11,6 +11,7 @@ import { log } from "../utils/logger.js";
 import { isLoopbackRpc, rpcConnection } from "../utils/http.js";
 import { redactSecrets } from "../security/redact.js";
 import type { PendingSwap, Store } from "./db.js";
+import { readReserved, stripReserved } from "./reservedNotes.js";
 import { randomUUID } from "node:crypto";
 
 export type PendingOutcome = "confirmed" | "failed" | "expired" | "unknown";
@@ -260,13 +261,10 @@ async function reconcileOne(
 }
 
 function releaseForRetry(store: Store, row: PendingSwap): void {
-  const reservedRaw = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
-  const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "0");
-  if (row.positionId && reservedRaw) {
-    store.restoreReservedRaw(row.positionId, reservedRaw, Number.isFinite(reservedUsd) ? reservedUsd : 0);
-    store.updatePendingSwap(row.id, {
-      notes: (row.notes ?? "").replace(/reserved_raw=\d+/g, "").replace(/reserved_usd=[0-9.]+/g, "").trim(),
-    });
+  const reserved = readReserved(row.notes);
+  if (row.positionId && reserved.raw) {
+    store.restoreReservedRaw(row.positionId, reserved.raw, reserved.usd);
+    store.updatePendingSwap(row.id, { notes: stripReserved(row.notes) });
   }
   if (row.side !== "sell" || !row.positionId) return;
   const stillInFlight = store.listUnresolvedPending().some(
@@ -462,12 +460,11 @@ async function applyConfirmedSell(
   } else {
     const prev = pos.quantityRaw && /^\d+$/.test(pos.quantityRaw) ? BigInt(pos.quantityRaw) : 0n;
     const next = BigInt(walletAmt);
-    const reservedRawText = /reserved_raw=(\d+)/.exec(row.notes ?? "")?.[1];
-    const reservedUsd = Number(/reserved_usd=([0-9.]+)/.exec(row.notes ?? "")?.[1] ?? "");
-    if (prev > 0n && reservedRawText && Number.isFinite(reservedUsd) && reservedUsd > 0) {
-      const originalRaw = prev + BigInt(reservedRawText);
+    const reserved = readReserved(row.notes);
+    if (prev > 0n && reserved.raw && reserved.usd > 0) {
+      const originalRaw = prev + BigInt(reserved.raw);
       if (next <= originalRaw) {
-        const originalUsd = pos.remainingUsd + reservedUsd;
+        const originalUsd = pos.remainingUsd + reserved.usd;
         const sold = originalRaw - next;
         const costSold = (originalUsd * Number(sold)) / Number(originalRaw);
         const pnl = exitUsd != null ? exitUsd - costSold : -costSold;

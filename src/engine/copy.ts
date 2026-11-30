@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AppConfig, NormalizedAlert, OpenPosition, SkipReason } from "../types.js";
 import type { EnvConfig } from "../config.js";
 import type { Store } from "../store/db.js";
+import { formatReservedUsd } from "../store/reservedNotes.js";
 import type { ExecutionRouter } from "../execution/index.js";
 import type { SwapResult } from "../execution/types.js";
 import type { KillSwitch } from "../utils/killswitch.js";
@@ -765,7 +766,7 @@ Live buy succeeded but DB insert failed.\npending=<code>${pendingId}</code>\ntx=
                 const notes = this.store.getPendingSwap(result.pendingId)?.notes ?? "";
                 if (!notes.includes("reserved_raw=")) {
                   this.store.updatePendingSwap(result.pendingId, {
-                    notes: `${notes} reserved_raw=${sellRaw} reserved_usd=${reservedUsd}`.trim(),
+                    notes: `${notes} reserved_raw=${sellRaw} reserved_usd=${formatReservedUsd(reservedUsd)}`.trim(),
                   });
                 }
               }

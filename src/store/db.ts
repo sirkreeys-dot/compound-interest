@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { DailyStats, OpenPosition, SkipRecord, TraderStats } from "../types.js";
+import { formatReservedUsd } from "./reservedNotes.js";
 
 export class Store {
   private db: DatabaseSync;
@@ -624,7 +625,7 @@ export class Store {
       if (!(row.notes ?? "").includes("reserved_raw=")) {
         const reservedUsd = (Number(row.usd) * Number(inflight)) / Number(qty);
         this.updatePendingSwap(row.pending_id, {
-          notes: `${row.notes ?? ""} reserved_raw=${row.raw} reserved_usd=${reservedUsd}`.trim(),
+          notes: `${row.notes ?? ""} reserved_raw=${row.raw} reserved_usd=${formatReservedUsd(reservedUsd)}`.trim(),
         });
       }
       n++;

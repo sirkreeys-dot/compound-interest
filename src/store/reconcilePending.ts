@@ -243,10 +243,12 @@ async function reconcileOne(
   }
 
   const already = row.status === "unknown";
+  const kept = row.notes ?? "";
+  const mark = "recheck later — do not retry";
   opts.store.updatePendingSwap(row.id, {
     status: "unknown",
     error: "signature not final and blockhash may still be valid",
-    notes: "recheck later — do not retry",
+    notes: kept.includes(mark) ? kept : `${kept} ${mark}`.trim(),
   });
   if (!already) {
     await opts.tg.send(

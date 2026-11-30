@@ -355,4 +355,62 @@ describe("H2 realized losses", () => {
     assert.equal(store.getPendingSwap("sell-slice")!.status, "reconciled");
     store.close();
   });
+
+  it("keeps the reserved slice when a sell is unknown, and restores it if the sell expires", async () => {
+    const dir = path.join(tmp, "keep-notes");
+    fs.rmSync(dir, { recursive: true, force: true });
+    const store = new Store(dir);
+    const cfg = loadAppConfig(path.join(root, "config.example.yaml"));
+    store.insertPosition({
+      ...bag("kept"),
+      status: "open",
+      isDryRun: false,
+      quantityRaw: "60",
+      remainingUsd: 1.2,
+    });
+    store.insertPendingSwap({
+      id: "sell-kept",
+      chain: "solana",
+      side: "sell",
+      tokenAddress: MINT,
+      sellToken: MINT,
+      sizeUsd: 0.8,
+      positionId: "kept",
+      notes: "reserved_raw=40 reserved_usd=0.8",
+    });
+    store.updatePendingSwap("sell-kept", {
+      status: "broadcast",
+      txSignature: "sig-kept",
+      blockhash: "bh-kept",
+    });
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [null],
+      isBlockhashValid: async () => true,
+      getWalletTokenAmount: async () => "60",
+    });
+    const notes = store.getPendingSwap("sell-kept")!.notes ?? "";
+    assert.match(notes, /reserved_raw=40/);
+    assert.match(notes, /reserved_usd=0\.8/);
+    assert.match(notes, /do not retry/);
+    assert.equal(store.getPosition("kept")!.quantityRaw, "60");
+    await reconcilePendingSwaps({
+      store,
+      env: env(dir),
+      cfg,
+      tg: new TelegramNotifier("", ""),
+      rpcUrl: "http://127.0.0.1",
+      getSignatureStatuses: async () => [{ confirmationStatus: "confirmed", err: { InstructionError: [0, "Custom"] } }],
+      isBlockhashValid: async () => false,
+      getWalletTokenAmount: async () => "60",
+    });
+    const restored = store.getPosition("kept")!;
+    assert.equal(restored.quantityRaw, "100");
+    assert.ok(Math.abs(restored.remainingUsd - 2) < 1e-9);
+    store.close();
+  });
 });

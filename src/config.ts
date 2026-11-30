@@ -316,6 +316,9 @@ export function weakenedSafetySettings(cfg: AppConfig): string[] {
   if (cfg.sizing.maxUsdPerTrade > 5) {
     weakened.push(`maxUsdPerTrade ${cfg.sizing.maxUsdPerTrade} > 5`);
   }
+  if (!(cfg.sizing.maxUsdPerToken > 0) || cfg.sizing.maxUsdPerToken > 5) {
+    weakened.push(`maxUsdPerToken ${cfg.sizing.maxUsdPerToken} outside 1..5`);
+  }
   if (cfg.risk.dailyBudgetUsd > 40) {
     weakened.push(`dailyBudgetUsd ${cfg.risk.dailyBudgetUsd} > 40`);
   }

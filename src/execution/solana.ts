@@ -236,7 +236,10 @@ export class SolanaExecutor implements Executor {
       };
     }
     const order = (await orderRes.json()) as JupiterOrder;
-    if (mentionsPump(order)) return { ok: false, error: "pump_fun: blocked (fail closed)" };
+    // Buys and the buy-side round-trip quote stay blocked. A sell of a token we already hold may exit through pump.fun.
+    if ((opts.priority ?? "buy") !== "sell" && mentionsPump(order)) {
+      return { ok: false, error: "pump_fun: blocked (fail closed)" };
+    }
     return { ok: true, order };
   }
 
